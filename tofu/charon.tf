@@ -7,7 +7,7 @@ module "charon" {
   vm_id            = 165
   template_file_id = proxmox_download_file.debian_13_lxc_template.id
   cores            = 1
-  memory_mb        = 768
+  memory_mb        = 512
   disk_gb          = 4
   ipv4_address     = "192.168.2.65/24"
   ipv4_gateway     = local.ipv4_gateway
