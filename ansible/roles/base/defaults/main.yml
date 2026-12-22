@@ -1,0 +1,7 @@
+---
+base_timezone: America/Bogota
+# The .pub files are shared with OpenTofu; keep this list equal to tofu/locals.tf.
+base_ssh_keys_dir: "{{ playbook_dir }}/../tofu/ssh_keys"
+base_ssh_key_names:
+  - andrex
+  - ansible

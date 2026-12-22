@@ -1,0 +1,15 @@
+---
+# Defined before the restart: the drop-in was validated alone, so a broken main config must fail here.
+- name: Check the full sshd config
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false
+  register: base_sshd_config_check
+  listen: Restart sshd
+
+# Not a reload: under ssh.socket activation sshd cannot rebind port 22 after SIGHUP.
+- name: Restart sshd
+  ansible.builtin.systemd_service:
+    name: ssh
+    state: restarted
+  # force_handlers still runs later handlers on a host whose earlier handler failed.
+  when: base_sshd_config_check is success

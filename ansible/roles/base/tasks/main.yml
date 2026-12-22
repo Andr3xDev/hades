@@ -1,0 +1,92 @@
+---
+# First on purpose: a missing or empty key file must stop the run before any change.
+- name: Check the key list keeps the automation access
+  ansible.builtin.assert:
+    that: "'ansible' in base_ssh_key_names"
+    fail_msg: base_ssh_key_names must contain ansible
+    quiet: true
+
+- name: Check every SSH public key file
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.file', base_ssh_keys_dir ~ '/' ~ item ~ '.pub') is match('(ssh|ecdsa|sk)-[a-z0-9@.-]+ AAAA')
+    fail_msg: "{{ item }}.pub does not contain an SSH public key"
+    quiet: true
+  loop: "{{ base_ssh_key_names }}"
+
+# Also runs in --check: the dry run needs package lists and python3-apt on a new guest.
+- name: Refresh the apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  check_mode: false
+  changed_when: false
+
+- name: Upgrade packages without removing any
+  ansible.builtin.apt:
+    upgrade: safe
+    force_apt_get: true
+
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name: unattended-upgrades
+
+- name: Enable periodic unattended upgrades
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+    mode: "0644"
+
+- name: Limit unattended upgrades to security patches, without reboots
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/52unattended-upgrades-local
+    content: |
+      #clear Unattended-Upgrade::Origins-Pattern;
+      Unattended-Upgrade::Origins-Pattern {
+          "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+      };
+      Unattended-Upgrade::Automatic-Reboot "false";
+    mode: "0644"
+
+- name: Set the timezone
+  ansible.builtin.file:
+    src: "/usr/share/zoneinfo/{{ base_timezone }}"
+    dest: /etc/localtime
+    state: link
+
+- name: Ensure the root .ssh directory exists
+  ansible.builtin.file:
+    path: /root/.ssh
+    state: directory
+    mode: "0700"
+
+- name: Set the exact root authorized keys
+  ansible.builtin.copy:
+    dest: /root/.ssh/authorized_keys
+    content: |
+      {% for name in base_ssh_key_names %}
+      {{ lookup('ansible.builtin.file', base_ssh_keys_dir ~ '/' ~ name ~ '.pub') }}
+      {% endfor %}
+    mode: "0600"
+
+- name: Harden sshd
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    content: |
+      PermitRootLogin prohibit-password
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Restart sshd
+
+- name: Apply pending handlers before the login check
+  ansible.builtin.meta: flush_handlers
+
+# A reused multiplexed connection would succeed even if new logins fail.
+- name: Drop the current SSH connection
+  ansible.builtin.meta: reset_connection
+
+- name: Verify that a fresh SSH login works
+  ansible.builtin.ping:

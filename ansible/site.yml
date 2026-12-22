@@ -1,0 +1,5 @@
+---
+- name: Configure the base of every guest
+  hosts: guests
+  roles:
+    - base
