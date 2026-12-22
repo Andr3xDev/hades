@@ -5,7 +5,7 @@
 # VM disks are created straight from this image through import_from.
 # The "import" content type must be enabled on the storage.
 resource "proxmox_download_file" "debian_13_cloud_image" {
-  node_name    = "nyx"
+  node_name    = local.node_name
   datastore_id = "hdd"
   content_type = "import"
 
@@ -16,7 +16,7 @@ resource "proxmox_download_file" "debian_13_cloud_image" {
 }
 
 resource "proxmox_download_file" "debian_13_lxc_template" {
-  node_name    = "nyx"
+  node_name    = local.node_name
   datastore_id = "hdd"
   content_type = "vztmpl"
 
