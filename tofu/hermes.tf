@@ -1,4 +1,4 @@
-# Self-hosted GitHub Actions runner.
+# Pull-based deployer of this repository.
 module "hermes" {
   source = "./modules/lxc"
 

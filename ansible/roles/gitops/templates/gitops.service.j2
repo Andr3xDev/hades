@@ -1,0 +1,26 @@
+[Unit]
+Description=Plan pull requests and apply main
+Wants=network-online.target
+After=network-online.target
+# Written by `gitops accept`, the last bootstrap step.
+ConditionPathExists={{ gitops_home }}/state.json
+ConditionPathExists=!{{ gitops_home }}/paused
+
+[Service]
+Type=oneshot
+User={{ gitops_user }}
+Environment=GITOPS_HOME={{ gitops_home }}
+Environment=GITOPS_REPOSITORY={{ gitops_repository }}
+Environment=GITOPS_FINGERPRINT={{ gitops_owner_fingerprint }}
+Environment=GITOPS_KEY_URL={{ gitops_owner_key_url }}
+Environment=GNUPGHOME={{ gitops_home }}/gnupg
+Environment=SOPS_AGE_KEY_FILE={{ gitops_home }}/age.key
+Environment=TF_PLUGIN_CACHE_DIR={{ gitops_home }}/plugin-cache
+Environment=TF_IN_AUTOMATION=1
+Environment=ANSIBLE_NOCOLOR=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/lib/gitops/gitops.py run
+TimeoutStartSec=1h
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077

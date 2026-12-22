@@ -1,5 +1,21 @@
 ---
+# A machine that OpenTofu just created may not accept SSH yet. A dry run does not wait:
+# the machines a PR adds do not exist.
+- name: Wait for every guest
+  hosts: guests
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 180
+      when: not ansible_check_mode
+
 - name: Configure the base of every guest
   hosts: guests
   roles:
     - base
+
+- name: Configure the pull-based deployer
+  hosts: hermes
+  roles:
+    - gitops

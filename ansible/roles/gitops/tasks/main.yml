@@ -1,0 +1,246 @@
+---
+# This role runs on the deployer from inside its own service: never stop or restart gitops.service.
+- name: Install the Debian packages
+  ansible.builtin.apt:
+    name:
+      - ansible-core
+      - git
+      - gnupg
+      - openssh-client
+      - python3
+    # ansible-core recommends the whole community collection bundle.
+    install_recommends: false
+
+- name: Create the unprivileged service user
+  ansible.builtin.user:
+    name: "{{ gitops_user }}"
+    home: "{{ gitops_home }}"
+    shell: /usr/sbin/nologin
+    system: true
+
+- name: Create the private directories of the service
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ gitops_user }}"
+    group: "{{ gitops_user }}"
+    mode: "0700"
+  loop:
+    - "{{ gitops_home }}"
+    - "{{ gitops_home }}/gnupg"
+    - "{{ gitops_home }}/plugin-cache"
+  register: gitops_service_dirs
+
+# A dry run of the first install creates no directory, so nothing can be downloaded into one.
+- name: Create the tool directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ gitops_tools_dir }}/downloads"
+    - "{{ gitops_tools_dir }}/tofu-{{ gitops_tofu_version }}"
+    - "{{ gitops_tools_dir }}/age-{{ gitops_age_version }}"
+    - /usr/local/lib/gitops
+
+- name: Download the pinned archives
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "{{ gitops_tools_dir }}/downloads/{{ item.url | basename }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    mode: "0644"
+  loop:
+    - url: "https://github.com/opentofu/opentofu/releases/download/v{{ gitops_tofu_version }}/tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
+      sha256: "{{ gitops_tofu_sha256 }}"
+    - url: "https://github.com/FiloSottile/age/releases/download/v{{ gitops_age_version }}/age-v{{ gitops_age_version }}-linux-amd64.tar.gz"
+      sha256: "{{ gitops_age_sha256 }}"
+    - url: "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/community-sops-{{ gitops_community_sops_version }}.tar.gz"
+      sha256: "{{ gitops_community_sops_sha256 }}"
+  loop_control:
+    label: "{{ item.url | basename }}"
+  when: not (ansible_check_mode and gitops_service_dirs is changed)
+
+- name: Install SOPS
+  ansible.builtin.get_url:
+    url: "https://github.com/getsops/sops/releases/download/v{{ gitops_sops_version }}/sops-v{{ gitops_sops_version }}.linux.amd64"
+    dest: /usr/local/bin/sops
+    checksum: "sha256:{{ gitops_sops_sha256 }}"
+    mode: "0755"
+
+# A dry run does not download a new version, so there is nothing to unpack or link yet.
+- name: Unpack and link OpenTofu and age
+  when: not ansible_check_mode
+  block:
+    - name: Unpack the archives
+      ansible.builtin.unarchive:
+        src: "{{ gitops_tools_dir }}/downloads/{{ item.archive }}"
+        dest: "{{ gitops_tools_dir }}/{{ item.dir }}"
+        remote_src: true
+        creates: "{{ gitops_tools_dir }}/{{ item.dir }}/{{ item.creates }}"
+      loop:
+        - archive: "tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
+          dir: "tofu-{{ gitops_tofu_version }}"
+          creates: tofu
+        - archive: "age-v{{ gitops_age_version }}-linux-amd64.tar.gz"
+          dir: "age-{{ gitops_age_version }}"
+          creates: age/age-keygen
+
+    - name: Link the binaries
+      ansible.builtin.file:
+        src: "{{ gitops_tools_dir }}/{{ item }}"
+        dest: "/usr/local/bin/{{ item | basename }}"
+        state: link
+      loop:
+        - "tofu-{{ gitops_tofu_version }}/tofu"
+        - "age-{{ gitops_age_version }}/age/age"
+        - "age-{{ gitops_age_version }}/age/age-keygen"
+
+- name: Install the community.sops collection
+  ansible.builtin.command:
+    argv:
+      - ansible-galaxy
+      - collection
+      - install
+      - "{{ gitops_tools_dir }}/downloads/community-sops-{{ gitops_community_sops_version }}.tar.gz"
+      - --collections-path=/usr/share/ansible/collections
+  register: gitops_collection
+  changed_when: "'was installed successfully' in gitops_collection.stdout | default('')"
+
+- name: Look for the owner key in the dedicated keyring
+  ansible.builtin.command: &list_owner_key
+    argv:
+      - runuser
+      - -u
+      - "{{ gitops_user }}"
+      - --
+      - gpg
+      - --homedir={{ gitops_home }}/gnupg
+      - --batch
+      - --with-colons
+      - --list-keys
+      - "{{ gitops_owner_fingerprint }}"
+  register: gitops_owner_key
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Downloaded when the key is missing or the local primary key shows as expired or revoked. The
+# deployer only downloads again once a local key or subkey expired. A revocation or new subkey
+# published upstream changes nothing local, so neither one sees it: import it by hand.
+- name: Import the owner key
+  when:
+    - not (ansible_check_mode and gitops_service_dirs is changed)
+    - gitops_owner_key.rc != 0 or gitops_owner_key.stdout is search('^pub:[er]:', multiline=true)
+  block:
+    - name: Download the owner public key
+      ansible.builtin.get_url:
+        url: "{{ gitops_owner_key_url }}"
+        dest: "{{ gitops_tools_dir }}/downloads/owner.asc"
+        force: true
+        mode: "0644"
+
+    - name: Add it to the keyring
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ gitops_user }}"
+          - --
+          - gpg
+          - --homedir={{ gitops_home }}/gnupg
+          - --batch
+          - --import
+          - "{{ gitops_tools_dir }}/downloads/owner.asc"
+      changed_when: true
+
+- name: Read the keyring again
+  ansible.builtin.command: *list_owner_key
+  register: gitops_owner_key
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Check that the keyring holds the pinned primary key
+  ansible.builtin.assert:
+    that: >-
+      gitops_owner_key.stdout is search('^pub:.*\nfpr:::::::::' ~ gitops_owner_fingerprint ~ ':',
+      multiline=true)
+    fail_msg: "{{ gitops_owner_key_url }} does not provide the key {{ gitops_owner_fingerprint }}"
+    quiet: true
+  when: not ansible_check_mode
+
+# "creates" is what guarantees that an existing key is never replaced.
+- name: Create the age key of this machine
+  ansible.builtin.command:
+    argv:
+      - runuser
+      - -u
+      - "{{ gitops_user }}"
+      - --
+      - /usr/local/bin/age-keygen
+      - -pq
+      - -o
+      - "{{ gitops_home }}/age.key"
+    creates: "{{ gitops_home }}/age.key"
+
+- name: Keep the age key private
+  ansible.builtin.file:
+    path: "{{ gitops_home }}/age.key"
+    owner: "{{ gitops_user }}"
+    group: "{{ gitops_user }}"
+    mode: "0600"
+  when: not ansible_check_mode
+
+- name: Install the deployer script
+  ansible.builtin.copy:
+    src: gitops.py
+    dest: /usr/local/lib/gitops/gitops.py
+    mode: "0755"
+    # A script that does not parse would leave the deployer unable to deploy its own fix.
+    validate: python3 -m py_compile %s
+
+- name: Install the gitops command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/gitops
+    content: |
+      #!/bin/sh
+      # A run needs the whole environment of the unit, so it goes through systemd.
+      [ "$1" = run ] && exec systemctl start gitops.service
+      # The service user may not be able to read the directory of the caller.
+      cd {{ gitops_home }} || exit
+      exec runuser -u {{ gitops_user }} -- env GITOPS_HOME={{ gitops_home }} \
+        GITOPS_REPOSITORY={{ gitops_repository }} /usr/local/lib/gitops/gitops.py "$@"
+    mode: "0755"
+
+- name: Install the service and timer units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop:
+    - gitops.service
+    - gitops.timer
+  notify: Reload systemd and restart the gitops timer
+
+- name: Enable the timer
+  ansible.builtin.systemd_service:
+    name: gitops.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Read the public age recipient
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/age-keygen
+      - -y
+      - "{{ gitops_home }}/age.key"
+  register: gitops_age_recipient
+  check_mode: false
+  changed_when: false
+  failed_when: not ansible_check_mode and gitops_age_recipient.rc != 0
+
+- name: Show the public age recipient to add to .sops.yaml
+  ansible.builtin.debug:
+    msg: "{{ gitops_age_recipient.stdout | default('') }}"

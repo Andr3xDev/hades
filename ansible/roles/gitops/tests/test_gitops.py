@@ -1,0 +1,412 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "files"))
+
+import gitops  # noqa: E402
+
+GITHUB = {"GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"}
+REAL_DEPLOY = gitops.deploy
+
+
+def generate_key(user_id):
+    subprocess.run(
+        ["gpg", "--batch", "--passphrase", "", "--quick-gen-key", user_id, "ed25519", "sign"],
+        check=True,
+        capture_output=True,
+    )
+    listing = subprocess.run(
+        ["gpg", "--batch", "--list-keys", "--with-colons", user_id],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+
+
+def setUpModule():
+    # A throwaway GNUPGHOME: the real keyring is never read or written.
+    global gnupg_home, environment, OWNER, OTHER
+    gnupg_home = tempfile.TemporaryDirectory()
+    environment = mock.patch.dict(os.environ, {"GNUPGHOME": gnupg_home.name})
+    environment.start()
+    OWNER = generate_key("owner")
+    OTHER = generate_key("other")
+
+
+def tearDownModule():
+    subprocess.run(["gpgconf", "--kill", "all"], check=True)
+    environment.stop()
+    gnupg_home.cleanup()
+
+
+class RepositoryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name) / "repo"
+        # Same object format as the real repository.
+        self.git(
+            "init", "--quiet", "--object-format=sha256", "--initial-branch=main", str(self.repo),
+            cwd=directory.name,
+        )
+        self.base = self.commit("base", OWNER)
+
+    def git(self, *args, cwd=None, env=None):
+        isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        identity = {
+            f"GIT_{role}_{field}": "test@localhost"
+            for role in ("AUTHOR", "COMMITTER")
+            for field in ("NAME", "EMAIL")
+        }
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd or self.repo,
+            env=os.environ | isolated | identity | (env or {}),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def commit(self, name, signer=None, env=None):
+        (self.repo / name).write_text(name)
+        self.git("add", name)
+        signature = [f"-S{signer}"] if signer else ["--no-gpg-sign"]
+        self.git("commit", "--quiet", *signature, "-m", name, env=env)
+        return self.git("rev-parse", "HEAD")
+
+    def branch_commit(self, name, signer):
+        self.git("checkout", "--quiet", "-b", name, "main")
+        commit = self.commit(name, signer)
+        self.git("checkout", "--quiet", "main")
+        return commit
+
+    def github_merge(self, head):
+        self.git("merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", "merge", head, env=GITHUB)
+        return self.git("rev-parse", "HEAD")
+
+
+class TrustRuleTest(RepositoryTest):
+    def rejection(self, commit):
+        return gitops.rejection(self.repo, commit, self.base, OWNER)
+
+    def test_accepts_commit_signed_by_owner(self):
+        self.assertIsNone(self.rejection(self.commit("change", OWNER)))
+
+    def test_rejects_commit_signed_by_someone_else(self):
+        self.assertIn("rejected", self.rejection(self.commit("change", OTHER)))
+
+    def test_rejects_unsigned_commit(self):
+        self.assertIn("rejected", self.rejection(self.commit("change")))
+
+    def test_accepts_consecutive_github_merges_of_signed_heads(self):
+        self.github_merge(self.branch_commit("one", OWNER))
+        merge = self.github_merge(self.branch_commit("two", OWNER))
+
+        self.assertIsNone(self.rejection(merge))
+
+    def test_rejects_github_merge_of_unsigned_head(self):
+        merge = self.github_merge(self.branch_commit("one", None))
+
+        self.assertIn("head is not signed", self.rejection(merge))
+
+    def test_rejects_merge_with_tampered_content(self):
+        self.github_merge(self.branch_commit("one", OWNER))
+        (self.repo / "injected").write_text("injected")
+        self.git("add", "injected")
+        self.git("commit", "--quiet", "--amend", "--no-edit", "--no-gpg-sign", env=GITHUB)
+
+        self.assertIn("content differs", self.rejection(self.git("rev-parse", "HEAD")))
+
+    def test_rejects_squash_merge(self):
+        self.git("merge", "--quiet", "--squash", self.branch_commit("one", OWNER))
+        self.git("commit", "--quiet", "--no-gpg-sign", "-m", "squash", env=GITHUB)
+
+        self.assertIn("squash", self.rejection(self.git("rev-parse", "HEAD")))
+
+    def test_rejects_rollback_to_an_older_signed_commit(self):
+        newer = self.commit("change", OWNER)
+
+        self.assertIn("descend", gitops.rejection(self.repo, self.base, newer, OWNER))
+
+    def test_rejects_unsigned_commit_under_a_valid_github_merge(self):
+        self.commit("sneaked")
+        merge = self.github_merge(self.branch_commit("one", OWNER))
+
+        self.assertIn("squash", self.rejection(merge))
+
+    def test_rejects_unsigned_merge_from_another_committer(self):
+        head = self.branch_commit("one", OWNER)
+        self.git("merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", "merge", head)
+
+        self.assertIn("GitHub did not make", self.rejection(self.git("rev-parse", "HEAD")))
+
+
+class HeadSignatureTest(RepositoryTest):
+    def test_refuses_a_head_without_the_owner_signature_before_running_its_code(self):
+        for name, signer in (("unsigned", None), ("stranger", OTHER)):
+            head = self.branch_commit(name, signer)
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, {"GITOPS_FINGERPRINT": OWNER}),
+                mock.patch.object(gitops, "checkout") as checkout,
+                mock.patch.object(gitops, "tofu_init") as tofu_init,
+                mock.patch.object(gitops, "dry_run"),
+            ):
+                with self.assertRaisesRegex(gitops.DeployError, "not signed"):
+                    gitops.check_head(self.repo, self.base, head, "token")
+                checkout.assert_not_called()
+                tofu_init.assert_not_called()
+
+
+class ExpiredKeyTest(RepositoryTest):
+    def test_downloads_an_extended_owner_key_once_the_local_copy_expired(self):
+        with tempfile.TemporaryDirectory() as machine:
+            past = "--faked-system-time=20200101T000000!"
+
+            def gpg(*args):
+                command = ["gpg", "--batch", "--passphrase", "", *args]
+                return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+            gpg(past, "--quick-gen-key", "aging", "ed25519", "sign", "1d")
+            listing = gpg("--list-keys", "--with-colons", "aging")
+            key = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+            expired = gpg("--armor", "--export", key)
+            gpg("--quick-set-expire", key, "0")
+            published = Path(machine) / "owner.asc"
+            published.write_text(gpg("--armor", "--export", key))
+            commit = self.commit("change", key)
+
+            environment = {"GNUPGHOME": machine, "GITOPS_KEY_URL": published.as_uri()}
+            with mock.patch.dict(os.environ, environment):
+                subprocess.run(["gpg", "--batch", "--import"], input=expired.encode(), check=True, capture_output=True)
+                self.assertFalse(gitops.signed_by(self.repo, commit, key))
+
+                gitops.refresh_expired_owner_key(key)
+
+                self.assertTrue(gitops.signed_by(self.repo, commit, key))
+                subprocess.run(["gpgconf", "--kill", "all"], check=True)
+
+
+class ApplyStateTest(RepositoryTest):
+    def setUp(self):
+        super().setUp()
+        patchers = {
+            "environment": mock.patch.dict(os.environ, {"GITOPS_HOME": str(self.repo.parent)}),
+            "tofu_init": mock.patch.object(gitops, "tofu_init"),
+            "deploy": mock.patch.object(gitops, "deploy", side_effect=gitops.DeployError("boom")),
+            "github": mock.patch.object(gitops, "github"),
+            "pulls": mock.patch.object(gitops, "check_pull_requests"),
+        }
+        # Not patch.stopall: it would also undo the module-wide GNUPGHOME.
+        self.mocks = {}
+        for name, patcher in patchers.items():
+            self.mocks[name] = patcher.start()
+            self.addCleanup(patcher.stop)
+        self.deploy = self.mocks["deploy"]
+        gitops.save_state({"accepted": self.base})
+
+    def run_once(self):
+        with (
+            mock.patch.object(gitops, "fetch"),
+            mock.patch.object(gitops, "git", self.local_git),
+            mock.patch.object(gitops, "github_token", return_value="token"),
+            mock.patch.dict(os.environ, {"GITOPS_FINGERPRINT": OWNER}),
+        ):
+            gitops.run_once()
+
+    def statuses(self):
+        return [call.args[2]["state"] for call in self.mocks["github"].call_args_list]
+
+    def test_init_failure_is_retried_a_few_times_and_never_blocks_pull_requests(self):
+        self.mocks["tofu_init"].side_effect = gitops.NotStarted("tofu init failed")
+
+        for _ in range(gitops.MAX_ATTEMPTS + 2):
+            self.run_once()
+
+        self.assertEqual(self.mocks["tofu_init"].call_count, gitops.MAX_ATTEMPTS)
+        self.assertEqual(self.mocks["pulls"].call_count, gitops.MAX_ATTEMPTS + 2)
+        self.assertEqual(self.statuses(), ["error", "failure"])
+
+    def test_untrusted_main_runs_nothing(self):
+        self.commit("sneaked")
+
+        self.run_once()
+
+        self.mocks["tofu_init"].assert_not_called()
+        self.deploy.assert_not_called()
+        self.mocks["pulls"].assert_not_called()
+        self.assertEqual(self.statuses(), ["failure"])
+
+    def test_apply_that_fails_after_starting_is_not_repeated(self):
+        self.deploy.side_effect = REAL_DEPLOY
+        summary = {"add": 1, "change": 0, "destroy": 0, "destroyed_machines": 0, "new_hosts": set()}
+        saved = []
+
+        def tofu_apply(*_):
+            saved.append(gitops.load_state().get("applying"))
+            raise OSError("lost connection")
+
+        with (
+            mock.patch.object(gitops, "tofu_plan", return_value=(Path("plan"), summary)),
+            mock.patch.object(gitops, "tofu_apply", side_effect=tofu_apply),
+        ):
+            self.run_once()
+            self.run_once()
+
+        self.assertEqual(saved, [self.base])
+
+    def test_interrupted_apply_is_reported_and_not_repeated(self):
+        gitops.save_state({"accepted": self.base, "applying": self.base})
+
+        self.run_once()
+        self.run_once()
+
+        self.deploy.assert_not_called()
+        self.assertEqual(self.statuses(), ["error"])
+
+    def local_git(self, _repo, *args, check=True, real=gitops.git):
+        return real(self.repo, *args, check=check)
+
+    def test_failed_commit_runs_again_only_after_retry_or_a_new_commit(self):
+        self.run_once()
+        self.run_once()
+        self.assertEqual(self.deploy.call_count, 1)
+
+        gitops.retry()
+        self.run_once()
+        self.assertEqual(self.deploy.call_count, 2)
+
+        self.commit("fix", OWNER)
+        self.run_once()
+        self.assertEqual(self.deploy.call_count, 3)
+
+
+class LatePushTest(RepositoryTest):
+    """Real fetch from a local upstream; GitHub, OpenTofu and Ansible are fakes."""
+
+    def setUp(self):
+        super().setUp()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "GITOPS_HOME": home.name,
+                "GITOPS_REPOSITORY": "me/repo",
+                "GITOPS_FINGERPRINT": OWNER,
+                # Environment config outranks the disabled user config: github.com is the upstream.
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{self.repo}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/me/repo.git",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        result = {"commit": self.base, "status": "success", "description": "applied"}
+        gitops.save_state({"accepted": self.base, "result": result})
+
+    def test_checks_a_head_pushed_after_the_first_fetch(self):
+        statuses = []
+
+        def github(_token, path, body=None):
+            if body:
+                statuses.append((path, body["state"]))
+                return {}
+            self.head = self.branch_commit("late", OWNER)
+            shas = [self.head, "0" * 64]
+            return [{"head": {"sha": sha, "repo": {"full_name": "me/repo"}}} for sha in shas]
+
+        with (
+            mock.patch.object(gitops, "github", github),
+            mock.patch.object(gitops, "github_token", return_value="token"),
+            mock.patch.object(gitops, "tofu_init"),
+            mock.patch.object(gitops, "dry_run", return_value="ok"),
+        ):
+            gitops.run_once()
+
+        path = f"statuses/{self.head}"
+        self.assertEqual([s for s in statuses if s[0] == path], [(path, "pending"), (path, "success")])
+        self.assertFalse([s for s in statuses if "0" * 64 in s[0]])
+
+
+class GuardTest(unittest.TestCase):
+    def summary(self, resource_type, actions):
+        change = {"actions": actions, "after": {"initialization": [{"hostname": "new"}]}}
+        resource = {"mode": "managed", "type": resource_type, "change": change}
+        return gitops.plan_summary({"resource_changes": [resource]})
+
+    def test_blocks_deleting_or_replacing_a_machine(self):
+        for resource_type in ("proxmox_virtual_environment_container", "proxmox_virtual_environment_vm"):
+            for actions in (["delete"], ["delete", "create"], ["create", "delete"]):
+                with self.subTest(resource_type=resource_type, actions=actions):
+                    with self.assertRaises(gitops.DeployError):
+                        gitops.guard(self.summary(resource_type, actions))
+
+    def test_allows_machine_updates_and_deleting_other_resources(self):
+        gitops.guard(self.summary("proxmox_virtual_environment_container", ["update"]))
+        gitops.guard(self.summary("proxmox_download_file", ["delete"]))
+
+    def test_deploy_and_dry_run_refuse_a_destructive_plan_before_running_anything(self):
+        summary = self.summary("proxmox_virtual_environment_container", ["delete"])
+        starting = mock.Mock()
+        runs = {
+            "deploy": lambda: gitops.deploy(Path("source"), None, starting),
+            "dry_run": lambda: gitops.dry_run(Path("source"), None),
+        }
+        for name, run in runs.items():
+            with (
+                self.subTest(name),
+                mock.patch.object(gitops, "tofu_plan", return_value=(Path("plan"), summary)),
+                mock.patch.object(gitops, "tofu_apply") as tofu_apply,
+                mock.patch.object(gitops, "playbook", return_value=(0, "")) as playbook,
+            ):
+                starting.reset_mock()
+                with self.assertRaisesRegex(gitops.DeployError, "blocked"):
+                    run()
+                starting.assert_not_called()
+                tofu_apply.assert_not_called()
+                playbook.assert_not_called()
+
+    def test_dry_run_excuses_only_unreachable_machines_the_plan_creates(self):
+        new_hosts = self.summary("proxmox_virtual_environment_container", ["create"])["new_hosts"]
+        recap = "new : ok=0 changed=0 unreachable=1 failed=0\nold : ok=3 changed=0 unreachable=0 failed={}\n"
+
+        self.assertTrue(gitops.check_passed(4, recap.format(0), new_hosts))
+        self.assertFalse(gitops.check_passed(4, recap.format(1), new_hosts))
+        self.assertFalse(gitops.check_passed(4, recap.format(0), set()))
+
+
+class RedactTest(unittest.TestCase):
+    def test_masks_each_line_of_a_multiline_secret(self):
+        secret = "-----BEGIN KEY-----\nc2VjcmV0LWJvZHk\n-----END KEY-----"
+
+        # The journal is filtered one output line at a time.
+        self.assertEqual(gitops.redact("key: c2VjcmV0LWJvZHk\n", [secret]), "key: ***\n")
+
+
+class PullRequestTest(unittest.TestCase):
+    def test_ignores_forks_and_heads_already_checked_against_main(self):
+        def pull(sha, repository):
+            return {"head": {"sha": sha, "repo": repository and {"full_name": repository}}}
+
+        pulls = [
+            pull("own", "Me/repo"),
+            pull("fork", "stranger/repo"),
+            pull("deleted-fork", None),
+            pull("done", "Me/repo"),
+        ]
+        with mock.patch.dict(os.environ, {"GITOPS_REPOSITORY": "Me/repo"}):
+            heads = gitops.unchecked_heads(pulls, {"done": "main-sha"}, "main-sha")
+
+        self.assertEqual(heads, ["own"])
+
+
+if __name__ == "__main__":
+    unittest.main()
