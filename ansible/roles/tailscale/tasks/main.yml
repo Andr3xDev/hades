@@ -1,0 +1,153 @@
+---
+# Also runs in --check, so that a bad secret fails the pull request and not the deploy.
+# The result is not hidden: it shows the expression, never the value.
+- name: Check the join secret
+  ansible.builtin.assert:
+    that: tailscale_join_secret.startswith('tskey-client-')
+    fail_msg: >-
+      tailscale_join_oauth_client_secret in secrets/ansible.sops.yaml is missing or is not an
+      OAuth client secret (it must start with "tskey-client-").
+    quiet: true
+
+- name: Look for the TUN device
+  ansible.builtin.stat:
+    path: /dev/net/tun
+  register: tailscale_tun
+
+- name: Check that the container has the TUN device
+  ansible.builtin.assert:
+    that: tailscale_tun.stat.exists
+    fail_msg: >-
+      /dev/net/tun is missing. On the Proxmox host run "pct set <vmid> --dev0 /dev/net/tun"
+      and then "pct reboot <vmid>".
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Download the repository signing key
+  ansible.builtin.get_url:
+    url: "{{ tailscale_repository_key_url }}"
+    dest: "{{ tailscale_repository_keyring }}"
+    checksum: "sha256:{{ tailscale_repository_key_sha256 }}"
+    mode: "0644"
+
+- name: Add the Tailscale repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/tailscale.list
+    content: |
+      deb [signed-by={{ tailscale_repository_keyring }}] https://pkgs.tailscale.com/stable/debian trixie main
+    mode: "0644"
+
+- name: Persist IP forwarding
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-tailscale.conf
+    content: |
+      net.ipv4.ip_forward = 1
+    mode: "0644"
+
+# A dry run cannot count on the package: its repository may not be configured yet.
+- name: Install and configure Tailscale
+  when: not ansible_check_mode
+  vars:
+    tailscale_node: "{{ tailscale_status.stdout | from_json }}"
+    # The control plane lists a route here only once it is approved and this node serves it.
+    tailscale_route_active: >-
+      {{ tailscale_node.BackendState == 'Running'
+      and tailscale_advertise_routes.split(',')
+      | difference(tailscale_node.Self.PrimaryRoutes | default([])) | length == 0 }}
+  block:
+    - name: Install the packages
+      ansible.builtin.apt:
+        name:
+          - procps
+          - tailscale
+        update_cache: true
+
+    # Unconditional, so that a run that failed here is repaired by the next one.
+    - name: Apply IP forwarding
+      ansible.builtin.command: /usr/sbin/sysctl -p /etc/sysctl.d/99-tailscale.conf
+      changed_when: false
+
+    - name: Enable the Tailscale daemon
+      ansible.builtin.systemd_service:
+        name: tailscaled
+        enabled: true
+        state: started
+
+    - name: Read the state of the node
+      ansible.builtin.command: tailscale status --json
+      register: tailscale_status
+      changed_when: false
+      # Right after its start the daemon has not loaded its state yet.
+      until: tailscale_node.BackendState not in ['NoState', 'Starting']
+      retries: 10
+      delay: 3
+
+    # The secret goes through stdin, and pipelining keeps the module arguments off the disk.
+    - name: Join the tailnet
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - up
+          - --reset
+          - --auth-key=file:/dev/stdin
+          - "--advertise-tags={{ tailscale_tag }}"
+          - --accept-dns=false
+          - --timeout=60s
+        stdin: "{{ tailscale_join_secret }}?ephemeral=false&preauthorized=true"
+      vars:
+        ansible_pipelining: true
+      register: tailscale_join
+      when: tailscale_node.BackendState == 'NeedsLogin'
+      changed_when: true
+      failed_when: false
+      no_log: true
+
+    - name: Report why the join failed
+      ansible.builtin.fail:
+        msg: >-
+          tailscale up failed:
+          {{ tailscale_join.stderr | regex_replace('tskey-[A-Za-z0-9_-]+', 'tskey-REDACTED') }}
+      when: tailscale_join.rc | default(0) != 0
+
+    # Without flags, "up" only reconnects and keeps every preference.
+    - name: Bring a stopped node up
+      ansible.builtin.command: tailscale up
+      when: tailscale_node.BackendState == 'Stopped'
+      changed_when: true
+      timeout: 60
+
+    - name: Set the node preferences
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - set
+          - "--advertise-routes={{ tailscale_advertise_routes }}"
+          - --accept-dns=false
+          - --accept-routes=false
+      changed_when: false
+
+    - name: Wait for the route to be active
+      ansible.builtin.command: tailscale status --json
+      register: tailscale_status
+      changed_when: false
+      until: tailscale_route_active
+      retries: 10
+      delay: 3
+      # The assert below explains the failure; the raw status lists account names.
+      ignore_errors: true
+      no_log: true
+
+    - name: Check that the node serves the route
+      ansible.builtin.assert:
+        that: tailscale_route_active
+        fail_msg: >-
+          The node is {{ tailscale_node.BackendState }} and the control plane reports these routes
+          for it: {{ tailscale_node.Self.PrimaryRoutes | default([]) }}. Expected
+          {{ tailscale_advertise_routes }} approved; see autoApprovers in tofu/tailscale.tf.
+        quiet: true
+
+    # The base role only upgrades Debian security patches unattended. Its own task, after the
+    # route: a refusal here cannot leave the route unset.
+    - name: Enable automatic updates
+      ansible.builtin.command: tailscale set --auto-update
+      changed_when: false

@@ -15,7 +15,14 @@
   roles:
     - base
 
+# Before any single-host service: a play whose hosts all fail ends the run, and the deployer
+# must still be able to update itself.
 - name: Configure the pull-based deployer
   hosts: hermes
   roles:
     - gitops
+
+- name: Configure the Tailscale subnet router
+  hosts: charon
+  roles:
+    - tailscale
