@@ -4,6 +4,10 @@ terraform {
       source  = "bpg/proxmox"
       version = "~> 0.127.0"
     }
+    tailscale = {
+      source  = "tailscale/tailscale"
+      version = "~> 0.30.0"
+    }
   }
 }
 
@@ -13,3 +17,6 @@ provider "proxmox" {
   # Proxmox uses a self-signed certificate; the API is reachable on the LAN only.
   insecure = true
 }
+
+# The OAuth client comes from TAILSCALE_OAUTH_CLIENT_ID and TAILSCALE_OAUTH_CLIENT_SECRET.
+provider "tailscale" {}

@@ -56,10 +56,12 @@ resource "proxmox_virtual_environment_container" "this" {
   lifecycle {
     prevent_destroy = var.protected
 
-    # Only used at creation; Ansible manages the container afterwards.
+    # The first two are only used at creation; Ansible manages the container afterwards.
+    # Devices are added by hand: Proxmox lets only root@pam pass them through, not an API token.
     ignore_changes = [
       operating_system[0].template_file_id,
       initialization[0].user_account,
+      device_passthrough,
     ]
   }
 }
