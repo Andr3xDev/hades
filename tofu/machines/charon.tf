@@ -1,6 +1,6 @@
 # Tailscale subnet router.
 module "charon" {
-  source = "./modules/lxc"
+  source = "../modules/lxc"
 
   node_name        = local.node_name
   hostname         = "charon"

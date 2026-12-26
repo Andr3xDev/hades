@@ -3,12 +3,6 @@ locals {
   tailscale_home_route = "192.168.2.0/23"
 }
 
-# A tailnet already has a policy: importing it makes the first plan show what gets replaced.
-import {
-  to = tailscale_acl.this
-  id = "acl"
-}
-
 # The whole tailnet policy: anything not granted here is denied.
 resource "tailscale_acl" "this" {
   acl = jsonencode({
