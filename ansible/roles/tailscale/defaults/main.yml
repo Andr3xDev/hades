@@ -1,0 +1,16 @@
+---
+# Keep the route and the tag equal to tofu/tailscale.tf, which approves them.
+tailscale_advertise_routes: 192.168.2.0/23
+tailscale_tag: tag:charon
+
+# Signing key of the Debian trixie repository. A rotated key fails the download: update both.
+tailscale_repository_key_url: https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg
+tailscale_repository_key_sha256: 3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39
+# Not the path of the tailscale-archive-keyring package, which apt installs and which would rewrite it.
+tailscale_repository_keyring: /usr/share/keyrings/tailscale-pinned.gpg
+
+# OAuth client that can only create keys for the tag. The whole file is decrypted so that a
+# missing key reaches the assert as an empty string instead of failing inside the lookup.
+tailscale_join_secret: >-
+  {{ (lookup('community.sops.sops', playbook_dir ~ '/../secrets/ansible.sops.yaml')
+  | from_yaml).tailscale_join_oauth_client_secret | default('') }}
