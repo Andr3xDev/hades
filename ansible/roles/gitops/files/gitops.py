@@ -9,12 +9,11 @@ state.json:
   attempts  "commit context [main]" -> tries that failed before changing anything
   posted    "commit context" -> last status sent, so only changes are posted
 
-Secrets come from Infisical once `gitops login` wrote infisical.json, and from SOPS until then.
+Secrets come from Infisical, with the machine identity that `gitops login` saves.
 """
 
 import contextlib
 import fcntl
-import getpass
 import json
 import os
 import re
@@ -22,49 +21,41 @@ import subprocess
 import sys
 import tempfile
 import traceback
-import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+from infisical import (
+    HTTP_TIMEOUT_SECONDS,
+    REQUIRED_KEYS,
+    NotStarted,
+    github_token,
+    home,
+    infisical_groups,
+    login,
+    open_without_redirects,
+)
+
 PLAN_CONTEXT = "hades/plan"
 APPLY_CONTEXT = "hades/apply"
 GITHUB_COMMITTER = "noreply@github.com"
 GITHUB_DESCRIPTION_LIMIT = 140
-HTTP_TIMEOUT_SECONDS = 30
 MAX_ATTEMPTS = 5
 SHORTEST_REDACTED = 8
 EXPIRED_KEY = re.compile(r"^(pub|sub):e:", re.M)
 MACHINE_TYPE = re.compile(r"proxmox_(virtual_environment_)?(cloned_)?(vm2?|container)")
 RECAP = re.compile(r"^(\S+)\s+: ok=\d+\s+changed=\d+\s+unreachable=(\d+)\s+failed=(\d+)", re.M)
-SECRET_GROUPS = ("tofu", "ansible", "github")
-# Keys of the ansible group and the variables that hand them to Ansible.
-ANSIBLE_ENV = {
-    "ansible_ssh_private_key": "HADES_ANSIBLE_SSH_PRIVATE_KEY",
-    "tailscale_join_oauth_client_secret": "HADES_TAILSCALE_JOIN_SECRET",
-}
-# Without these Ansible or the statuses would fall back to SOPS or crash.
-REQUIRED_KEYS = {"ansible": tuple(ANSIBLE_ENV), "github": ("github_token",)}
 
 
 class DeployError(Exception):
     """The commit failed. The message is published, so it must never carry output."""
 
 
-class NotStarted(Exception):
-    """Failed before changing anything, so it is worth another try. The message is published."""
-
-
 class Secrets(NamedTuple):
     env: dict[str, str]  # for tofu
     masked: list[str]  # every value that must not reach the journal
     ansible_env: dict[str, str]  # for ansible-playbook
-
-
-def home() -> Path:
-    return Path(os.environ.get("GITOPS_HOME", "/var/lib/gitops"))
 
 
 def load_state() -> dict:
@@ -268,132 +259,6 @@ def run(
     return process.returncode, "".join(lines)
 
 
-def decrypt(path: Path | str) -> dict:
-    result = subprocess.run(
-        ["sops", "decrypt", "--output-type", "json", str(path)],
-        stdout=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    return json.loads(result.stdout)
-
-
-def credential_path() -> Path:
-    """Machine identity of this deployer. Deleting the file returns it to SOPS."""
-    return home() / "infisical.json"
-
-
-def infisical_project() -> str:
-    if not (project := os.environ.get("GITOPS_INFISICAL_PROJECT_ID")):
-        raise NotStarted("the Infisical project ID is empty: set gitops_infisical_project_id")
-    return project
-
-
-@contextlib.contextmanager
-def infisical_errors() -> Iterator[None]:
-    """Replace any failure by one whose message carries no response body or secret."""
-    try:
-        yield
-    except NotStarted:
-        raise
-    except urllib.error.HTTPError as error:
-        raise NotStarted(f"Infisical answered HTTP {error.code}") from None
-    except Exception as error:
-        raise NotStarted(f"cannot read from Infisical ({type(error).__name__})") from None
-
-
-def infisical_request(path: str, token: str | None = None, form: dict | None = None) -> dict:
-    headers = {"User-Agent": "gitops"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        f"{os.environ['GITOPS_INFISICAL_URL']}{path}",
-        data=urllib.parse.urlencode(form).encode() if form else None,
-        headers=headers,
-    )
-    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-        return json.load(response)
-
-
-def infisical_login(credential: dict) -> str:
-    return infisical_request("/api/v1/auth/universal-auth/login", form=credential)["accessToken"]
-
-
-def infisical_folder(token: str, path: str) -> dict[str, str]:
-    query = urllib.parse.urlencode(
-        {
-            "projectId": infisical_project(),
-            "environment": os.environ["GITOPS_INFISICAL_ENVIRONMENT"],
-            "secretPath": path,
-            # Values are used as stored, as with SOPS.
-            "expandSecretReferences": "false",
-        }
-    )
-    secrets = infisical_request(f"/api/v4/secrets?{query}", token)["secrets"]
-    if any(secret["secretValueHidden"] for secret in secrets):
-        raise NotStarted(f"the Infisical identity cannot read the values of {path}")
-    return {secret["secretKey"]: secret["secretValue"] for secret in secrets}
-
-
-def header_token(token: str) -> str:
-    """The GitHub token as it can go into a header."""
-    token = token.strip()
-    # http.client quotes a refused header value in its error, which would put the token in the journal.
-    if not re.fullmatch(r"[!-~]+", token):
-        raise NotStarted("github_token is blank or has whitespace, control or non-ASCII characters")
-    return token
-
-
-def check_group(name: str, values: dict[str, str]) -> None:
-    """Refuse an Infisical folder that lacks what a run needs."""
-    if not values:
-        raise NotStarted(f"Infisical folder /{name} is empty")
-    if missing := [key for key in REQUIRED_KEYS.get(name, ()) if not values.get(key)]:
-        raise NotStarted(f"Infisical folder /{name} lacks {', '.join(missing)}")
-    if name == "github":
-        header_token(values["github_token"])
-
-
-def infisical_groups(*names: str) -> tuple[dict[str, dict[str, str]], list[str]]:
-    """Secret groups by name, and the credentials to mask along with them."""
-    with infisical_errors():
-        credential = json.loads(credential_path().read_text())
-        token = infisical_login(credential)
-        groups = {name: infisical_folder(token, f"/{name}") for name in names}
-        masked = [credential["clientSecret"], token]
-    for name, values in groups.items():
-        check_group(name, values)
-    return groups, masked
-
-
-def sops_groups(source: Path, *names: str) -> tuple[dict[str, dict], list[str]]:
-    groups = {}
-    for name in names:
-        try:
-            groups[name] = decrypt(source / "secrets" / f"{name}.sops.yaml")
-        except subprocess.CalledProcessError:
-            raise NotStarted(f"cannot decrypt secrets/{name}.sops.yaml") from None
-    return groups, []
-
-
-def ansible_environment(values: dict[str, str]) -> dict[str, str]:
-    env = {variable: values[key] for key, variable in ANSIBLE_ENV.items() if key in values}
-    if key := env.get("HADES_ANSIBLE_SSH_PRIVATE_KEY"):
-        # OpenSSH needs the final newline, which a web form may drop.
-        env["HADES_ANSIBLE_SSH_PRIVATE_KEY"] = key.rstrip() + "\n"
-    return env
-
-
-def github_token(repo: Path, commit: str) -> str:
-    """From Infisical, or else read from a trusted commit only."""
-    if credential_path().exists():
-        return header_token(infisical_groups("github")[0]["github"]["github_token"])
-    with tempfile.NamedTemporaryFile("w", suffix=".sops.yaml") as file:
-        file.write(git(repo, "show", f"{commit}:secrets/github.sops.yaml").stdout)
-        file.flush()
-        return header_token(decrypt(file.name)["github_token"])
-
-
 def github(token: str, path: str, body: dict | None = None) -> object:
     request = urllib.request.Request(
         f"https://api.github.com/repos/{os.environ['GITOPS_REPOSITORY']}/{path}",
@@ -405,7 +270,7 @@ def github(token: str, path: str, body: dict | None = None) -> object:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+    with open_without_redirects(request) as response:
         return json.load(response)
 
 
@@ -442,13 +307,9 @@ def tofu_command(source: Path, *args: str) -> list[str]:
 
 
 def tofu_init(source: Path, token: str) -> Secrets:
-    names = ("tofu", "ansible")
-    if credential_path().exists():
-        values, credentials = infisical_groups(*names)
-    else:
-        values, credentials = sops_groups(source, *names)
+    values, credentials = infisical_groups("tofu", "ansible")
     masked = [*values["tofu"].values(), *values["ansible"].values(), token, *credentials]
-    secrets = Secrets(values["tofu"], masked, ansible_environment(values["ansible"]))
+    secrets = Secrets(values["tofu"], masked, {key: values["ansible"][key] for key in REQUIRED_KEYS["ansible"]})
     command = tofu_command(source, "init", "-input=false", "-no-color", "-lockfile=readonly")
     if run(command, secrets, env=secrets.env)[0]:
         raise NotStarted("tofu init failed")
@@ -485,7 +346,7 @@ def playbook(source: Path, secrets: Secrets, *flags: str) -> tuple[int, str]:
         ["ansible-playbook", "site.yml", *flags],
         secrets,
         cwd=directory,
-        env={"ANSIBLE_CONFIG": str(directory / "ansible.cfg"), **secrets.ansible_env},
+        env={**secrets.ansible_env, "ANSIBLE_CONFIG": str(directory / "ansible.cfg")},
     )
 
 
@@ -625,7 +486,7 @@ def run_once() -> None:
     if reason is None:
         state["accepted"] = main
         save_state(state)
-    token = github_token(repo, state["accepted"])
+    token = github_token()
     result = state.get("result")
     # Sends a status that was lost. A rejection of the same commit wins, or the two would alternate.
     if result and not (reason and result["commit"] == main):
@@ -663,49 +524,16 @@ def retry() -> None:
     save_state(state)
 
 
-def login() -> None:
-    """Save the machine identity only once it can read all that a run needs."""
-    try:
-        infisical_project()
-        credential = {
-            "clientId": input("Client ID: ").strip(),
-            "clientSecret": getpass.getpass("Client secret: ").strip(),
-        }
-        with infisical_errors():
-            token = infisical_login(credential)
-            # The root always exists, so this proves access to the project.
-            print(f"/: {', '.join(infisical_folder(token, '/')) or 'no secrets'}")
-            problems = []
-            for name in SECRET_GROUPS:
-                try:
-                    keys = infisical_folder(token, f"/{name}")
-                except urllib.error.HTTPError as error:
-                    if error.code != 404:
-                        raise
-                    keys = {}
-                print(f"/{name}: {', '.join(keys) or 'MISSING or empty'}")
-                try:
-                    check_group(name, keys)
-                except NotStarted as error:
-                    problems.append(str(error))
-            if problems:
-                raise NotStarted("; ".join(problems))
-    except NotStarted as error:
-        sys.exit(f"nothing saved: {error}")
-    temporary = home() / "infisical.json.new"
-    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-        os.fchmod(file.fileno(), 0o600)
-        json.dump(credential, file)
-    temporary.replace(credential_path())
-    print(f"saved {credential_path()}: secrets now come from Infisical only")
-
-
 def main(args: list[str]) -> None:
     commands = {"run": run_once, "accept": accept, "retry": retry, "login": login}
     if not args or args[0] not in commands:
         sys.exit("usage: gitops run | retry | login | accept <commit>")
     with open(home() / "lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("waiting for the running deploy to finish", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         commands[args[0]](*args[1:])
 
 

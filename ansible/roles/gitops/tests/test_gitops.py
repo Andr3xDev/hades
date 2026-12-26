@@ -1,13 +1,16 @@
 import contextlib
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "files"))
 
 import gitops  # noqa: E402
+import infisical  # noqa: E402
 
 GITHUB = {"GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"}
 REAL_DEPLOY = gitops.deploy
@@ -451,7 +455,7 @@ class RedactTest(unittest.TestCase):
 
 
 class SecretSourceTest(unittest.TestCase):
-    """Infisical and SOPS are fakes: nothing reaches the network."""
+    """Infisical is a fake: nothing reaches the network."""
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -496,7 +500,7 @@ class SecretSourceTest(unittest.TestCase):
 
     def tofu_init(self):
         with (
-            mock.patch.object(gitops, "infisical_request", self.request),
+            mock.patch.object(infisical, "infisical_request", self.request),
             mock.patch.object(gitops, "run", return_value=(0, "")),
         ):
             return gitops.tofu_init(Path("source"), "github-token")
@@ -504,9 +508,10 @@ class SecretSourceTest(unittest.TestCase):
     def save_credential(self, secret="client-secret-value"):
         self.credential.write_text(json.dumps({"clientId": "id", "clientSecret": secret}))
 
-    def login(self, secret):
+    def login(self, secret, terminal=True):
         with (
-            mock.patch.object(gitops, "infisical_request", self.request),
+            mock.patch.object(infisical, "infisical_request", self.request),
+            mock.patch.object(sys, "stdin", mock.Mock(isatty=mock.Mock(return_value=terminal))),
             mock.patch("builtins.input", return_value="id"),
             mock.patch("getpass.getpass", return_value=secret),
             contextlib.redirect_stdout(io.StringIO()) as output,
@@ -516,27 +521,26 @@ class SecretSourceTest(unittest.TestCase):
 
     def test_reads_the_groups_from_infisical_and_masks_every_value(self):
         self.save_credential()
+        self.folders["/ansible"]["PATH"] = "path-value"
 
-        with mock.patch.object(gitops, "decrypt") as decrypt:
-            secrets = self.tofu_init()
+        secrets = self.tofu_init()
 
-        decrypt.assert_not_called()
         self.assertEqual(secrets.env, self.folders["/tofu"])
-        self.assertEqual(secrets.ansible_env["HADES_ANSIBLE_SSH_PRIVATE_KEY"], "private-key-value\n")
-        self.assertEqual(secrets.ansible_env["HADES_TAILSCALE_JOIN_SECRET"], "join-secret-value")
+        self.assertEqual(
+            secrets.ansible_env,
+            {key: self.folders["/ansible"][key] for key in infisical.REQUIRED_KEYS["ansible"]},
+        )
         self.assertLessEqual(
-            {"key-id-value", "join-secret-value", "client-secret-value", "access-token-value"},
+            {"key-id-value", "join-secret-value", "client-secret-value", "access-token-value", "path-value"},
             set(secrets.masked),
         )
 
-    def test_infisical_failure_is_retried_without_secrets_and_without_sops(self):
+    def test_infisical_failure_is_retried_without_secrets(self):
         self.save_credential("wrong-secret-value")
 
-        with mock.patch.object(gitops, "decrypt") as decrypt:
-            with self.assertRaises(gitops.NotStarted) as raised:
-                self.tofu_init()
+        with self.assertRaises(gitops.NotStarted) as raised:
+            self.tofu_init()
 
-        decrypt.assert_not_called()
         self.assertEqual(str(raised.exception), "Infisical answered HTTP 401")
 
     def test_refuses_hidden_missing_or_empty_secrets(self):
@@ -556,12 +560,15 @@ class SecretSourceTest(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(gitops.NotStarted, message):
                 self.tofu_init()
 
-    def test_uses_sops_without_the_credential_file(self):
-        with mock.patch.object(gitops, "decrypt", return_value={"key": "value"}) as decrypt:
-            secrets = self.tofu_init()
+    def test_without_a_credential_file_asks_for_a_login(self):
+        with self.assertRaisesRegex(gitops.NotStarted, "gitops login"):
+            self.tofu_init()
 
-        self.assertEqual(decrypt.call_count, 2)
-        self.assertEqual(secrets.env, {"key": "value"})
+    def test_login_refuses_to_prompt_without_a_terminal(self):
+        with self.assertRaisesRegex(SystemExit, "interactive terminal"):
+            self.login("client-secret-value", terminal=False)
+
+        self.assertEqual(list(self.credential.parent.iterdir()), [])
 
     def test_login_saves_nothing_for_bad_credentials(self):
         with self.assertRaisesRegex(SystemExit, "nothing saved: Infisical answered HTTP 401"):
@@ -594,31 +601,51 @@ class SecretSourceTest(unittest.TestCase):
         self.assertNotIn("token-value", message + output.getvalue())
         self.assertEqual(list(self.credential.parent.iterdir()), [])
 
-    def github_tokens(self, stored):
-        """The token as read from SOPS, then from Infisical."""
-        with (
-            mock.patch.object(gitops, "git", return_value=mock.Mock(stdout="encrypted")),
-            mock.patch.object(gitops, "decrypt", return_value={"github_token": stored}),
-        ):
-            yield lambda: gitops.github_token(Path("repo"), "commit")
+    def github_token(self, stored):
         self.save_credential()
         self.folders["/github"]["github_token"] = stored
-        with mock.patch.object(gitops, "infisical_request", self.request):
-            yield lambda: gitops.github_token(Path("repo"), "commit")
+        with mock.patch.object(infisical, "infisical_request", self.request):
+            return gitops.github_token()
 
     def test_strips_whitespace_around_the_github_token(self):
-        for read in self.github_tokens(" token-value\r\n"):
-            self.assertEqual(read(), "token-value")
+        self.assertEqual(self.github_token(" token-value\r\n"), "token-value")
 
     def test_refuses_a_github_token_unfit_for_a_header_without_printing_it(self):
         for stored in ("token\nvalue", "token value", "token\x00value", "token-válue", " \n"):
-            self.credential.unlink(missing_ok=True)
-            for read in self.github_tokens(stored):
-                with self.subTest(stored=stored):
-                    with self.assertRaises(gitops.NotStarted) as raised:
-                        read()
-                    self.assertNotIn("token-", str(raised.exception))
-                    self.assertNotIn("válue", str(raised.exception))
+            with self.subTest(stored=stored):
+                with self.assertRaises(gitops.NotStarted) as raised:
+                    self.github_token(stored)
+                self.assertNotIn("token-", str(raised.exception))
+                self.assertNotIn("válue", str(raised.exception))
+
+
+class RedirectTest(unittest.TestCase):
+    def test_never_follows_a_redirect_with_the_authorization_header(self):
+        paths = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "/elsewhere")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/first"
+        request = urllib.request.Request(url, headers={"Authorization": "Bearer token"})
+
+        with mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"}):
+            with self.assertRaisesRegex(urllib.error.HTTPError, "302") as raised:
+                infisical.open_without_redirects(request)
+
+        raised.exception.close()
+        self.assertEqual(paths, ["/first"])
 
 
 class PullRequestTest(unittest.TestCase):

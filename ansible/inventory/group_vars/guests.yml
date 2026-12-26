@@ -1,8 +1,9 @@
 ---
 ansible_user: root
-# Set by the deployer; otherwise decrypted on demand with the age key in SOPS_AGE_KEY.
-# rstrip=false: OpenSSH keys need their trailing newline.
+# Read from the environment, under the name of its Infisical key. The HADES_* name can go in the
+# next change. OpenSSH needs LF lines and a final newline, which a web form may not keep.
 ansible_ssh_private_key: >-
-  {{ lookup('ansible.builtin.env', 'HADES_ANSIBLE_SSH_PRIVATE_KEY')
-  or lookup('community.sops.sops', inventory_dir ~ '/../../secrets/ansible.sops.yaml',
-  extract='["ansible_ssh_private_key"]', rstrip=false) }}
+  {{ (lookup('ansible.builtin.env', 'ansible_ssh_private_key')
+  or lookup('ansible.builtin.env', 'HADES_ANSIBLE_SSH_PRIVATE_KEY')
+  or undef(hint='set the environment variable ansible_ssh_private_key'))
+  | regex_replace('\r') | regex_replace('(?s)^\s*(.*?)\s*$', '\1\n') }}

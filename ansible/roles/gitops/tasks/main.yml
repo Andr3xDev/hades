@@ -40,71 +40,32 @@
   loop:
     - "{{ gitops_tools_dir }}/downloads"
     - "{{ gitops_tools_dir }}/tofu-{{ gitops_tofu_version }}"
-    - "{{ gitops_tools_dir }}/age-{{ gitops_age_version }}"
     - /usr/local/lib/gitops
 
-- name: Download the pinned archives
+- name: Download the pinned OpenTofu archive
   ansible.builtin.get_url:
-    url: "{{ item.url }}"
-    dest: "{{ gitops_tools_dir }}/downloads/{{ item.url | basename }}"
-    checksum: "sha256:{{ item.sha256 }}"
+    url: "https://github.com/opentofu/opentofu/releases/download/v{{ gitops_tofu_version }}/tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
+    dest: "{{ gitops_tools_dir }}/downloads/tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
+    checksum: "sha256:{{ gitops_tofu_sha256 }}"
     mode: "0644"
-  loop:
-    - url: "https://github.com/opentofu/opentofu/releases/download/v{{ gitops_tofu_version }}/tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
-      sha256: "{{ gitops_tofu_sha256 }}"
-    - url: "https://github.com/FiloSottile/age/releases/download/v{{ gitops_age_version }}/age-v{{ gitops_age_version }}-linux-amd64.tar.gz"
-      sha256: "{{ gitops_age_sha256 }}"
-    - url: "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/community-sops-{{ gitops_community_sops_version }}.tar.gz"
-      sha256: "{{ gitops_community_sops_sha256 }}"
-  loop_control:
-    label: "{{ item.url | basename }}"
   when: not (ansible_check_mode and gitops_service_dirs is changed)
 
-- name: Install SOPS
-  ansible.builtin.get_url:
-    url: "https://github.com/getsops/sops/releases/download/v{{ gitops_sops_version }}/sops-v{{ gitops_sops_version }}.linux.amd64"
-    dest: /usr/local/bin/sops
-    checksum: "sha256:{{ gitops_sops_sha256 }}"
-    mode: "0755"
-
 # A dry run does not download a new version, so there is nothing to unpack or link yet.
-- name: Unpack and link OpenTofu and age
+- name: Unpack and link OpenTofu
   when: not ansible_check_mode
   block:
-    - name: Unpack the archives
+    - name: Unpack the archive
       ansible.builtin.unarchive:
-        src: "{{ gitops_tools_dir }}/downloads/{{ item.archive }}"
-        dest: "{{ gitops_tools_dir }}/{{ item.dir }}"
+        src: "{{ gitops_tools_dir }}/downloads/tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
+        dest: "{{ gitops_tools_dir }}/tofu-{{ gitops_tofu_version }}"
         remote_src: true
-        creates: "{{ gitops_tools_dir }}/{{ item.dir }}/{{ item.creates }}"
-      loop:
-        - archive: "tofu_{{ gitops_tofu_version }}_linux_amd64.tar.gz"
-          dir: "tofu-{{ gitops_tofu_version }}"
-          creates: tofu
-        - archive: "age-v{{ gitops_age_version }}-linux-amd64.tar.gz"
-          dir: "age-{{ gitops_age_version }}"
-          creates: age/age-keygen
+        creates: "{{ gitops_tools_dir }}/tofu-{{ gitops_tofu_version }}/tofu"
 
-    - name: Link the binaries
+    - name: Link the binary
       ansible.builtin.file:
-        src: "{{ gitops_tools_dir }}/{{ item }}"
-        dest: "/usr/local/bin/{{ item | basename }}"
+        src: "{{ gitops_tools_dir }}/tofu-{{ gitops_tofu_version }}/tofu"
+        dest: /usr/local/bin/tofu
         state: link
-      loop:
-        - "tofu-{{ gitops_tofu_version }}/tofu"
-        - "age-{{ gitops_age_version }}/age/age"
-        - "age-{{ gitops_age_version }}/age/age-keygen"
-
-- name: Install the community.sops collection
-  ansible.builtin.command:
-    argv:
-      - ansible-galaxy
-      - collection
-      - install
-      - "{{ gitops_tools_dir }}/downloads/community-sops-{{ gitops_community_sops_version }}.tar.gz"
-      - --collections-path=/usr/share/ansible/collections
-  register: gitops_collection
-  changed_when: "'was installed successfully' in gitops_collection.stdout | default('')"
 
 - name: Look for the owner key in the dedicated keyring
   ansible.builtin.command: &list_owner_key
@@ -169,27 +130,13 @@
     quiet: true
   when: not ansible_check_mode
 
-# "creates" is what guarantees that an existing key is never replaced.
-- name: Create the age key of this machine
-  ansible.builtin.command:
-    argv:
-      - runuser
-      - -u
-      - "{{ gitops_user }}"
-      - --
-      - /usr/local/bin/age-keygen
-      - -pq
-      - -o
-      - "{{ gitops_home }}/age.key"
-    creates: "{{ gitops_home }}/age.key"
-
-- name: Keep the age key private
-  ansible.builtin.file:
-    path: "{{ gitops_home }}/age.key"
-    owner: "{{ gitops_user }}"
-    group: "{{ gitops_user }}"
-    mode: "0600"
-  when: not ansible_check_mode
+# Goes first because gitops.py imports it.
+- name: Install the secret source module
+  ansible.builtin.copy:
+    src: infisical.py
+    dest: /usr/local/lib/gitops/infisical.py
+    mode: "0644"
+    validate: python3 -m py_compile %s
 
 - name: Install the deployer script
   ansible.builtin.copy:
@@ -233,18 +180,3 @@
     state: started
     daemon_reload: true
   when: not ansible_check_mode
-
-- name: Read the public age recipient
-  ansible.builtin.command:
-    argv:
-      - /usr/local/bin/age-keygen
-      - -y
-      - "{{ gitops_home }}/age.key"
-  register: gitops_age_recipient
-  check_mode: false
-  changed_when: false
-  failed_when: not ansible_check_mode and gitops_age_recipient.rc != 0
-
-- name: Show the public age recipient to add to .sops.yaml
-  ansible.builtin.debug:
-    msg: "{{ gitops_age_recipient.stdout | default('') }}"
