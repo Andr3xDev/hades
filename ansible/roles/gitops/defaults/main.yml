@@ -4,7 +4,7 @@ gitops_repository: Andr3xDev/hades
 gitops_owner_fingerprint: FE365D46C6F64C68203625EB72B6C2B7AAB35D58
 gitops_owner_key_url: https://github.com/Andr3xDev.gpg
 
-# Where the secrets are read from once `gitops login` ran. None of these is secret.
+# Where the secrets are read from. None of these is secret.
 gitops_infisical_url: https://us.infisical.com
 gitops_infisical_project_id: 7326ffe3-974f-4624-be2c-56604cf9bf8b
 gitops_infisical_environment: prod
@@ -16,13 +16,3 @@ gitops_tools_dir: /opt/gitops
 # To upgrade, change the version and its SHA-256 together.
 gitops_tofu_version: 1.13.11
 gitops_tofu_sha256: a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
-gitops_sops_version: 3.13.3
-gitops_sops_sha256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
-# Debian's age is too old for post-quantum (age1pq) keys.
-gitops_age_version: 1.4.0
-gitops_age_sha256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
-# The version comes from ansible/requirements.yml.
-gitops_community_sops_version: >-
-  {{ (lookup('ansible.builtin.file', playbook_dir ~ '/requirements.yml') | from_yaml).collections
-  | selectattr('name', 'equalto', 'community.sops') | map(attribute='version') | first }}
-gitops_community_sops_sha256: 244348bda9d68659563b4a5375387412ba8429a6fde41968dfbd7a49fcb82883

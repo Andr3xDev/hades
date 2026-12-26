@@ -8,7 +8,3 @@ crash.*.log
 
 # Python
 __pycache__/
-
-# age private keys
-keys.txt
-*.agekey
