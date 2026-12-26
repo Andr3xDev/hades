@@ -92,7 +92,9 @@ def fetch(repo: Path) -> None:
         # Clone, not init: it adopts the object format (SHA-256) of the remote.
         subprocess.run(["git", "clone", "--quiet", "--bare", url, str(repo)], check=True)
     git(repo, "worktree", "prune")
-    git(repo, "fetch", "--quiet", "--prune", url, "+refs/heads/*:refs/heads/*")
+    # PR heads outlive their branches: they prove what a squash merge was made of.
+    refspecs = ("+refs/heads/*:refs/heads/*", "+refs/pull/*/head:refs/pull/*/head")
+    git(repo, "fetch", "--quiet", "--prune", url, *refspecs)
 
 
 def has_commit(repo: Path, commit: str) -> bool:
@@ -141,6 +143,16 @@ def merge_tree(repo: Path, first: str, second: str) -> str | None:
     return result.stdout.split()[0] if result.returncode == 0 else None
 
 
+def squashes_signed_head(repo: Path, parent: str, tree: str, fingerprint: str) -> bool:
+    """Whether `tree` is the clean merge into `parent` of a PR head that the owner signed."""
+    listing = git(repo, "for-each-ref", "--format=%(objectname)", "refs/pull/*/head")
+    # Anyone can open a PR, so a matching head proves nothing without the owner signature.
+    return any(
+        merge_tree(repo, parent, head) == tree and signed_by(repo, head, fingerprint)
+        for head in listing.stdout.split()
+    )
+
+
 def rejection(repo: Path, commit: str, last_accepted: str, fingerprint: str) -> str | None:
     """Why main at `commit` is not trusted, or None when it is."""
     while commit != last_accepted:
@@ -153,8 +165,15 @@ def rejection(repo: Path, commit: str, last_accepted: str, fingerprint: str) -> 
             repo, "show", "-s", "--format=%P%n%T%n%ce", commit
         ).stdout.split("\n")[:3]
         parents = parents.split()
+        if (
+            len(parents) == 1
+            and committer == GITHUB_COMMITTER
+            and squashes_signed_head(repo, parents[0], tree, fingerprint)
+        ):
+            commit = parents[0]
+            continue
         if len(parents) != 2:
-            return "rejected: unsigned and not a merge commit (squash and rebase merges are not allowed)"
+            return "rejected: unsigned, and neither a GitHub merge nor a squash equal to a PR head signed by the owner"
         if committer != GITHUB_COMMITTER:
             return "rejected: unsigned merge commit that GitHub did not make"
         first, second = parents

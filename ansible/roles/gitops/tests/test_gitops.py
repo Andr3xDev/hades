@@ -91,6 +91,16 @@ class RepositoryTest(unittest.TestCase):
         self.git("merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", "merge", head, env=GITHUB)
         return self.git("rev-parse", "HEAD")
 
+    def pull_request(self, name, signer):
+        head = self.branch_commit(name, signer)
+        self.git("update-ref", f"refs/pull/{name}/head", head)
+        return head
+
+    def squash(self, head, env=GITHUB):
+        self.git("merge", "--quiet", "--squash", head)
+        self.git("commit", "--quiet", "--no-gpg-sign", "-m", "squash", env=env)
+        return self.git("rev-parse", "HEAD")
+
 
 class TrustRuleTest(RepositoryTest):
     def rejection(self, commit):
@@ -129,6 +139,40 @@ class TrustRuleTest(RepositoryTest):
         self.git("commit", "--quiet", "--no-gpg-sign", "-m", "squash", env=GITHUB)
 
         self.assertIn("squash", self.rejection(self.git("rev-parse", "HEAD")))
+
+    def test_accepts_consecutive_squashes_and_merges_of_signed_heads(self):
+        # All heads branch from base, so main has moved by the time the later ones land.
+        one, two, three = (self.pull_request(name, OWNER) for name in ("one", "two", "three"))
+        self.squash(one)
+        self.squash(two)
+
+        self.assertIsNone(self.rejection(self.github_merge(three)))
+
+    def test_rejects_squash_of_a_head_without_the_owner_signature(self):
+        for name, signer in (("unsigned", None), ("stranger", OTHER)):
+            with self.subTest(name):
+                self.git("checkout", "--quiet", "-B", "main", self.base)
+
+                squash = self.squash(self.pull_request(name, signer))
+
+                self.assertIn("rejected", self.rejection(squash))
+
+    def test_rejects_squash_with_tampered_content(self):
+        self.git("merge", "--quiet", "--squash", self.pull_request("one", OWNER))
+        injected = self.commit("injected", env=GITHUB)
+
+        self.assertIn("rejected", self.rejection(injected))
+
+    def test_rejects_squash_from_another_committer(self):
+        squash = self.squash(self.pull_request("one", OWNER), env=None)
+
+        self.assertIn("rejected", self.rejection(squash))
+
+    def test_rejects_unsigned_commit_under_a_valid_squash(self):
+        self.commit("sneaked")
+        squash = self.squash(self.pull_request("one", OWNER))
+
+        self.assertIn("rejected", self.rejection(squash))
 
     def test_rejects_rollback_to_an_older_signed_commit(self):
         newer = self.commit("change", OWNER)
@@ -311,6 +355,16 @@ class LatePushTest(RepositoryTest):
         self.addCleanup(patcher.stop)
         result = {"commit": self.base, "status": "success", "description": "applied"}
         gitops.save_state({"accepted": self.base, "result": result})
+
+    def test_fetches_pull_request_heads_whose_branch_was_deleted(self):
+        head = self.pull_request("one", OWNER)
+        self.git("branch", "--quiet", "-D", "one")
+        mirror = Path(os.environ["GITOPS_HOME"]) / "repo.git"
+
+        gitops.fetch(mirror)
+
+        fetched = gitops.git(mirror, "rev-parse", "--verify", "--quiet", "refs/pull/one/head", check=False)
+        self.assertEqual(fetched.stdout.strip(), head)
 
     def test_checks_a_head_pushed_after_the_first_fetch(self):
         statuses = []
