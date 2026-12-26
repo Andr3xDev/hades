@@ -4,6 +4,11 @@ gitops_repository: Andr3xDev/hades
 gitops_owner_fingerprint: FE365D46C6F64C68203625EB72B6C2B7AAB35D58
 gitops_owner_key_url: https://github.com/Andr3xDev.gpg
 
+# Where the secrets are read from once `gitops login` ran. None of these is secret.
+gitops_infisical_url: https://us.infisical.com
+gitops_infisical_project_id: 7326ffe3-974f-4624-be2c-56604cf9bf8b
+gitops_infisical_environment: prod
+
 gitops_user: gitops
 gitops_home: /var/lib/gitops
 gitops_tools_dir: /opt/gitops

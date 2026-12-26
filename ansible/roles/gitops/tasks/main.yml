@@ -209,7 +209,11 @@
       # The service user may not be able to read the directory of the caller.
       cd {{ gitops_home }} || exit
       exec runuser -u {{ gitops_user }} -- env GITOPS_HOME={{ gitops_home }} \
-        GITOPS_REPOSITORY={{ gitops_repository }} /usr/local/lib/gitops/gitops.py "$@"
+        GITOPS_REPOSITORY={{ gitops_repository }} \
+        GITOPS_INFISICAL_URL={{ gitops_infisical_url }} \
+        GITOPS_INFISICAL_PROJECT_ID={{ gitops_infisical_project_id }} \
+        GITOPS_INFISICAL_ENVIRONMENT={{ gitops_infisical_environment }} \
+        /usr/local/lib/gitops/gitops.py "$@"
     mode: "0755"
 
 - name: Install the service and timer units
