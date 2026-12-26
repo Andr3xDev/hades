@@ -4,6 +4,6 @@ locals {
   dns_servers  = ["1.1.1.1"]
 
   ssh_public_keys = [
-    for name in ["andrex", "ansible"] : trimspace(file("${path.module}/ssh_keys/${name}.pub"))
+    for name in ["andrex", "ansible"] : trimspace(file("${path.module}/../ssh_keys/${name}.pub"))
   ]
 }

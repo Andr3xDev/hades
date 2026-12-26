@@ -1,5 +1,5 @@
 ---
-# Keep the route and the tag equal to tofu/tailscale.tf, which approves them.
+# Keep the route and the tag equal to tofu/tailscale/main.tf, which approves them.
 tailscale_advertise_routes: 192.168.2.0/23
 tailscale_tag: tag:charon
 

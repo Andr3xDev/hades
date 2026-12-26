@@ -143,7 +143,7 @@
         fail_msg: >-
           The node is {{ tailscale_node.BackendState }} and the control plane reports these routes
           for it: {{ tailscale_node.Self.PrimaryRoutes | default([]) }}. Expected
-          {{ tailscale_advertise_routes }} approved; see autoApprovers in tofu/tailscale.tf.
+          {{ tailscale_advertise_routes }} approved; see autoApprovers in tofu/tailscale/main.tf.
         quiet: true
 
     # The base role only upgrades Debian security patches unattended. Its own task, after the
