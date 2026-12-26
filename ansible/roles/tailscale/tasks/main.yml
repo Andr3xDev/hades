@@ -5,8 +5,8 @@
   ansible.builtin.assert:
     that: tailscale_join_secret.startswith('tskey-client-')
     fail_msg: >-
-      tailscale_join_oauth_client_secret in secrets/ansible.sops.yaml is missing or is not an
-      OAuth client secret (it must start with "tskey-client-").
+      tailscale_join_oauth_client_secret (Infisical /ansible, or secrets/ansible.sops.yaml) is
+      missing or is not an OAuth client secret (it must start with "tskey-client-").
     quiet: true
 
 - name: Look for the TUN device

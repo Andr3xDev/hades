@@ -1,8 +1,13 @@
+import contextlib
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -443,6 +448,177 @@ class RedactTest(unittest.TestCase):
 
         # The journal is filtered one output line at a time.
         self.assertEqual(gitops.redact("key: c2VjcmV0LWJvZHk\n", [secret]), "key: ***\n")
+
+
+class SecretSourceTest(unittest.TestCase):
+    """Infisical and SOPS are fakes: nothing reaches the network."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.credential = Path(directory.name) / "infisical.json"
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "GITOPS_HOME": directory.name,
+                "GITOPS_INFISICAL_URL": "https://infisical.invalid",
+                "GITOPS_INFISICAL_PROJECT_ID": "project",
+                "GITOPS_INFISICAL_ENVIRONMENT": "prod",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.folders = {
+            "/": {"test": "test"},
+            "/tofu": {"AWS_ACCESS_KEY_ID": "key-id-value"},
+            "/ansible": {
+                "ansible_ssh_private_key": "private-key-value",
+                "tailscale_join_oauth_client_secret": "join-secret-value",
+            },
+            "/github": {"github_token": "github-token-value"},
+        }
+        self.hidden = False
+
+    def request(self, path, token=None, form=None):
+        if form:
+            if form["clientSecret"] != "client-secret-value":
+                raise urllib.error.HTTPError(path, 401, "client-secret-value", None, io.BytesIO())
+            return {"accessToken": "access-token-value"}
+        folder = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["secretPath"][0]
+        if folder not in self.folders:
+            raise urllib.error.HTTPError(path, 404, "not found", None, io.BytesIO())
+        return {
+            "secrets": [
+                {"secretKey": key, "secretValue": value, "secretValueHidden": self.hidden}
+                for key, value in self.folders[folder].items()
+            ]
+        }
+
+    def tofu_init(self):
+        with (
+            mock.patch.object(gitops, "infisical_request", self.request),
+            mock.patch.object(gitops, "run", return_value=(0, "")),
+        ):
+            return gitops.tofu_init(Path("source"), "github-token")
+
+    def save_credential(self, secret="client-secret-value"):
+        self.credential.write_text(json.dumps({"clientId": "id", "clientSecret": secret}))
+
+    def login(self, secret):
+        with (
+            mock.patch.object(gitops, "infisical_request", self.request),
+            mock.patch("builtins.input", return_value="id"),
+            mock.patch("getpass.getpass", return_value=secret),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            gitops.login()
+        return output.getvalue()
+
+    def test_reads_the_groups_from_infisical_and_masks_every_value(self):
+        self.save_credential()
+
+        with mock.patch.object(gitops, "decrypt") as decrypt:
+            secrets = self.tofu_init()
+
+        decrypt.assert_not_called()
+        self.assertEqual(secrets.env, self.folders["/tofu"])
+        self.assertEqual(secrets.ansible_env["HADES_ANSIBLE_SSH_PRIVATE_KEY"], "private-key-value\n")
+        self.assertEqual(secrets.ansible_env["HADES_TAILSCALE_JOIN_SECRET"], "join-secret-value")
+        self.assertLessEqual(
+            {"key-id-value", "join-secret-value", "client-secret-value", "access-token-value"},
+            set(secrets.masked),
+        )
+
+    def test_infisical_failure_is_retried_without_secrets_and_without_sops(self):
+        self.save_credential("wrong-secret-value")
+
+        with mock.patch.object(gitops, "decrypt") as decrypt:
+            with self.assertRaises(gitops.NotStarted) as raised:
+                self.tofu_init()
+
+        decrypt.assert_not_called()
+        self.assertEqual(str(raised.exception), "Infisical answered HTTP 401")
+
+    def test_refuses_hidden_missing_or_empty_secrets(self):
+        self.save_credential()
+        cases = {
+            "hidden": lambda: setattr(self, "hidden", True),
+            "lacks": lambda: self.folders["/ansible"].pop("tailscale_join_oauth_client_secret"),
+            "empty": lambda: self.folders["/tofu"].clear(),
+            "404": lambda: self.folders.pop("/tofu"),
+        }
+        complete = {path: dict(values) for path, values in self.folders.items()}
+        for name, damage in cases.items():
+            self.folders = {path: dict(values) for path, values in complete.items()}
+            self.hidden = False
+            damage()
+            message = "cannot read the values" if name == "hidden" else name
+            with self.subTest(name), self.assertRaisesRegex(gitops.NotStarted, message):
+                self.tofu_init()
+
+    def test_uses_sops_without_the_credential_file(self):
+        with mock.patch.object(gitops, "decrypt", return_value={"key": "value"}) as decrypt:
+            secrets = self.tofu_init()
+
+        self.assertEqual(decrypt.call_count, 2)
+        self.assertEqual(secrets.env, {"key": "value"})
+
+    def test_login_saves_nothing_for_bad_credentials(self):
+        with self.assertRaisesRegex(SystemExit, "nothing saved: Infisical answered HTTP 401"):
+            self.login("wrong-secret-value")
+
+        self.assertEqual(list(self.credential.parent.iterdir()), [])
+
+    def test_login_saves_a_private_file_and_prints_no_value(self):
+        self.folders["/"] = {"test": "root-secret-value"}
+
+        output = self.login("client-secret-value")
+
+        self.assertEqual(self.credential.stat().st_mode & 0o777, 0o600)
+        self.assertIn("/: test", output)
+        self.assertIn("/github: github_token", output)
+        self.assertNotIn("-value", output)
+
+    def test_login_saves_nothing_while_a_run_would_lack_secrets(self):
+        del self.folders["/tofu"]
+        del self.folders["/ansible"]["ansible_ssh_private_key"]
+        self.folders["/github"]["github_token"] = "bad\ntoken-value"
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as raised:
+                self.login("client-secret-value")
+
+        message = str(raised.exception)
+        for expected in ("nothing saved", "/tofu", "ansible_ssh_private_key", "github_token"):
+            self.assertIn(expected, message)
+        self.assertNotIn("token-value", message + output.getvalue())
+        self.assertEqual(list(self.credential.parent.iterdir()), [])
+
+    def github_tokens(self, stored):
+        """The token as read from SOPS, then from Infisical."""
+        with (
+            mock.patch.object(gitops, "git", return_value=mock.Mock(stdout="encrypted")),
+            mock.patch.object(gitops, "decrypt", return_value={"github_token": stored}),
+        ):
+            yield lambda: gitops.github_token(Path("repo"), "commit")
+        self.save_credential()
+        self.folders["/github"]["github_token"] = stored
+        with mock.patch.object(gitops, "infisical_request", self.request):
+            yield lambda: gitops.github_token(Path("repo"), "commit")
+
+    def test_strips_whitespace_around_the_github_token(self):
+        for read in self.github_tokens(" token-value\r\n"):
+            self.assertEqual(read(), "token-value")
+
+    def test_refuses_a_github_token_unfit_for_a_header_without_printing_it(self):
+        for stored in ("token\nvalue", "token value", "token\x00value", "token-válue", " \n"):
+            self.credential.unlink(missing_ok=True)
+            for read in self.github_tokens(stored):
+                with self.subTest(stored=stored):
+                    with self.assertRaises(gitops.NotStarted) as raised:
+                        read()
+                    self.assertNotIn("token-", str(raised.exception))
+                    self.assertNotIn("válue", str(raised.exception))
 
 
 class PullRequestTest(unittest.TestCase):
