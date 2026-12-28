@@ -16,7 +16,11 @@ HTTP_TIMEOUT_SECONDS = 30
 SECRET_GROUPS = ("tofu", "ansible", "github")
 # Without these a run would fail halfway or the statuses would crash.
 REQUIRED_KEYS = {
-    "ansible": ("ansible_ssh_private_key", "tailscale_join_oauth_client_secret"),
+    "ansible": (
+        "ansible_ssh_private_key",
+        "tailscale_join_oauth_client_secret",
+        "caddy_cloudflare_api_token",
+    ),
     "github": ("github_token",),
 }
 

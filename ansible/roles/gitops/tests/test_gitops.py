@@ -558,6 +558,7 @@ class SecretSourceTest(unittest.TestCase):
             "/ansible": {
                 "ansible_ssh_private_key": "private-key-value",
                 "tailscale_join_oauth_client_secret": "join-secret-value",
+                "caddy_cloudflare_api_token": "caddy-token-value",
             },
             "/github": {"github_token": "github-token-value"},
         }
