@@ -8,6 +8,10 @@ terraform {
       source  = "tailscale/tailscale"
       version = "~> 0.30.0"
     }
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 5.30.0"
+    }
   }
 }
 
@@ -20,3 +24,6 @@ provider "proxmox" {
 
 # The OAuth client comes from TAILSCALE_OAUTH_CLIENT_ID and TAILSCALE_OAUTH_CLIENT_SECRET.
 provider "tailscale" {}
+
+# The API token comes from CLOUDFLARE_API_TOKEN.
+provider "cloudflare" {}
