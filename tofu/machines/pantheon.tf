@@ -1,0 +1,18 @@
+# Apps with Docker Compose.
+module "pantheon" {
+  source = "../modules/vm"
+
+  node_name       = local.node_name
+  hostname        = "pantheon"
+  vm_id           = 130
+  image_file_id   = proxmox_download_file.debian_13_cloud_image.id
+  cores           = 3
+  memory_mb       = 4096
+  disk_gb         = 32
+  data_disk_gb    = 32
+  ipv4_address    = "${local.hosts.pantheon.ansible_host}/24"
+  ipv4_gateway    = local.ipv4_gateway
+  dns_servers     = local.dns_servers
+  ssh_public_keys = local.ssh_public_keys
+  protected       = true
+}

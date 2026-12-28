@@ -190,8 +190,19 @@ def rejection(repo: Path, commit: str, last_accepted: str, fingerprint: str) -> 
     return None
 
 
+def disk_sizes(machine: dict | None) -> dict:
+    return {disk.get("interface"): disk["size"] for disk in (machine or {}).get("disk") or []}
+
+
+def loses_data(change: dict) -> bool:
+    """A removed disk is detached by a mere update, and a shrink would fail halfway through the apply."""
+    after = disk_sizes(change.get("after"))
+    lost_disk = any(after.get(disk, 0) < size for disk, size in disk_sizes(change.get("before")).items())
+    return "delete" in change["actions"] or lost_disk
+
+
 def plan_summary(plan: dict) -> dict:
-    summary = {"add": 0, "change": 0, "destroy": 0, "destroyed_machines": 0, "new_hosts": set()}
+    summary = {"add": 0, "change": 0, "destroy": 0, "machines_losing_data": 0, "new_hosts": set()}
     for resource in plan.get("resource_changes", []):
         if resource.get("mode") != "managed":
             continue
@@ -201,7 +212,7 @@ def plan_summary(plan: dict) -> dict:
         summary["destroy"] += "delete" in actions
         if not MACHINE_TYPE.fullmatch(resource["type"]):
             continue
-        summary["destroyed_machines"] += "delete" in actions
+        summary["machines_losing_data"] += loses_data(resource["change"])
         if "create" in actions:
             after = resource["change"]["after"]
             initialization = after.get("initialization") or [{}]
@@ -210,9 +221,9 @@ def plan_summary(plan: dict) -> dict:
 
 
 def guard(summary: dict) -> None:
-    if summary["destroyed_machines"]:
+    if summary["machines_losing_data"]:
         raise DeployError(
-            f"blocked: plan destroys or replaces {summary['destroyed_machines']} machine(s)"
+            f"blocked: plan destroys, replaces or takes disks from {summary['machines_losing_data']} machine(s)"
         )
 
 

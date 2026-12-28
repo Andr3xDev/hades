@@ -1,0 +1,22 @@
+---
+# Signing key of the Docker apt repository. A rotated key fails the download: update both.
+docker_repository_key_url: https://download.docker.com/linux/debian/gpg
+docker_repository_key_sha256: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+docker_repository_keyring: /usr/share/keyrings/docker-pinned.asc
+
+# apt keeps these exact versions until they change here. Changing one restarts Docker.
+# Versions: https://download.docker.com/linux/debian/dists/trixie/stable/binary-amd64/Packages
+docker_packages:
+  containerd.io: 2.4.3-1~debian.13~trixie
+  docker-buildx-plugin: 0.39.1-1~debian.13~trixie
+  docker-ce: 5:29.10.2-1~debian.13~trixie
+  docker-ce-cli: 5:29.10.2-1~debian.13~trixie
+  # docker-ce recommends it, so it is installed and needs the same pin.
+  docker-ce-rootless-extras: 5:29.10.2-1~debian.13~trixie
+  docker-compose-plugin: 5.8.1-1~debian.13~trixie
+
+# Second SCSI disk of the VM (tofu/modules/vm). /dev/sdX names may change between boots.
+docker_data_device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+# Docker's own data directory, so named volumes need nothing from the apps. Images are not here:
+# containerd keeps them on the system disk, in /var/lib/containerd.
+docker_data_dir: /var/lib/docker
