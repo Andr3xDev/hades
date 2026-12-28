@@ -1,7 +1,7 @@
 ---
 base_timezone: America/Bogota
-# The .pub files are shared with OpenTofu; keep this list equal to tofu/machines/locals.tf.
+# Every .pub file here gets root access; OpenTofu reads the same directory.
 base_ssh_keys_dir: "{{ playbook_dir }}/../tofu/ssh_keys"
-base_ssh_key_names:
-  - andrex
-  - ansible
+base_ssh_key_names: >-
+  {{ query('ansible.builtin.fileglob', base_ssh_keys_dir ~ '/*.pub')
+  | map('basename') | map('splitext') | map('first') | sort }}
