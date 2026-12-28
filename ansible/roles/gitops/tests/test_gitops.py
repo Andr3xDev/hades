@@ -143,7 +143,7 @@ class TrustRuleTest(RepositoryTest):
 
         self.assertIn("content differs", self.rejection(self.git("rev-parse", "HEAD")))
 
-    def test_rejects_squash_merge(self):
+    def test_rejects_squash_of_a_signed_head_that_is_not_a_pull_request(self):
         self.git("merge", "--quiet", "--squash", self.branch_commit("one", OWNER))
         self.git("commit", "--quiet", "--no-gpg-sign", "-m", "squash", env=GITHUB)
 
@@ -216,6 +216,16 @@ class HeadSignatureTest(RepositoryTest):
                     gitops.check_head(self.repo, self.base, head, "token")
                 checkout.assert_not_called()
                 tofu_init.assert_not_called()
+
+    def test_refuses_a_signed_head_that_conflicts_with_main(self):
+        head = self.branch_commit("one", OWNER)
+        (self.repo / "one").write_text("other")
+        self.git("add", "one")
+        self.git("commit", "--quiet", "--no-gpg-sign", "-m", "other")
+
+        with mock.patch.dict(os.environ, {"GITOPS_FINGERPRINT": OWNER}):
+            with self.assertRaisesRegex(gitops.DeployError, "conflicts with main"):
+                gitops.check_head(self.repo, self.git("rev-parse", "HEAD"), head, "token")
 
 
 class ExpiredKeyTest(RepositoryTest):
@@ -323,6 +333,40 @@ class ApplyStateTest(RepositoryTest):
 
         self.deploy.assert_not_called()
         self.assertEqual(self.statuses(), ["error"])
+
+    def test_marks_a_head_as_checked_only_once_its_result_is_final(self):
+        state = gitops.load_state()
+        results = [gitops.NotStarted("tofu plan failed"), "ok"]
+
+        with mock.patch.object(gitops, "check_head", side_effect=results):
+            gitops.check_pull_request(self.repo, self.base, "head", "token", state)
+            self.assertEqual(state["checked"], {})
+
+            gitops.check_pull_request(self.repo, self.base, "head", "token", state)
+            self.assertEqual(state["checked"], {"head": self.base})
+
+    def test_rejection_of_main_wins_over_its_stored_result(self):
+        main = self.commit("sneaked")
+        result = {"commit": main, "status": "success", "description": "applied"}
+        gitops.save_state({"accepted": self.base, "result": result})
+
+        self.run_once()
+
+        self.assertEqual(self.statuses(), ["failure"])
+
+    def test_accept_refuses_a_short_or_unknown_hash(self):
+        cases = {self.base[:12]: "full commit hash", "0" * 64: "is not a commit"}
+        for commit, message in cases.items():
+            with (
+                self.subTest(message),
+                mock.patch.dict(os.environ, {"GITOPS_REPOSITORY": "me/repo"}),
+                mock.patch.object(gitops, "fetch"),
+                mock.patch.object(gitops, "git", self.local_git),
+                self.assertRaisesRegex(SystemExit, message),
+            ):
+                gitops.accept(commit)
+
+        self.assertEqual(gitops.load_state()["accepted"], self.base)
 
     def local_git(self, _repo, *args, check=True, real=gitops.git):
         return real(self.repo, *args, check=check)
@@ -443,10 +487,25 @@ class GuardTest(unittest.TestCase):
 
         self.assertTrue(gitops.check_passed(4, recap.format(0), new_hosts))
         self.assertFalse(gitops.check_passed(4, recap.format(1), new_hosts))
-        self.assertFalse(gitops.check_passed(4, recap.format(0), set()))
+        with self.assertRaisesRegex(gitops.NotStarted, "could not reach"):
+            gitops.check_passed(4, recap.format(0), set())
+
+        mixed_recap = "new : ok=0 changed=0 unreachable=1 failed=0\nold : ok=0 changed=0 unreachable=1 failed=0\n"
+        with self.assertRaisesRegex(gitops.NotStarted, "could not reach"):
+            gitops.check_passed(4, mixed_recap, new_hosts)
 
 
 class RedactTest(unittest.TestCase):
+    def test_run_masks_secrets_in_what_it_prints_and_returns(self):
+        secrets = gitops.Secrets({}, ["secret-value"], {})
+        command = [sys.executable, "-c", "print('key: secret-value')"]
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = gitops.run(command, secrets)
+
+        self.assertEqual(result, (0, "key: ***\n"))
+        self.assertEqual(output.getvalue(), "key: ***\n")
+
     def test_masks_each_line_of_a_multiline_secret(self):
         secret = "-----BEGIN KEY-----\nc2VjcmV0LWJvZHk\n-----END KEY-----"
 
