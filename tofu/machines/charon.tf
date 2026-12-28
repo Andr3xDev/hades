@@ -9,7 +9,7 @@ module "charon" {
   cores            = 1
   memory_mb        = 512
   disk_gb          = 4
-  ipv4_address     = "192.168.2.65/24"
+  ipv4_address     = "${local.hosts.charon.ansible_host}/24"
   ipv4_gateway     = local.ipv4_gateway
   dns_servers      = local.dns_servers
   ssh_public_keys  = local.ssh_public_keys

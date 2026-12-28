@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.11"
+  required_version = ">= 1.12"
 
   # Endpoint and credentials come from the environment (AWS_*).
   # The skip_* flags are needed because R2 is not AWS.

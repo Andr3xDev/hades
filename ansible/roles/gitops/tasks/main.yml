@@ -130,12 +130,32 @@
     quiet: true
   when: not ansible_check_mode
 
+# A script that fails to load would leave the deployer unable to deploy its own fix. The tests
+# import both, so they run before either one is installed, also in a dry run.
+- name: Test the deployer
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -B
+      - -m
+      - unittest
+      - discover
+      - -s
+      - "{{ role_path }}/tests"
+  environment:
+    # A test that forgot its own temporary home must not reach the real state.
+    GITOPS_HOME: /nonexistent
+  delegate_to: localhost
+  check_mode: false
+  changed_when: false
+
 # Goes first because gitops.py imports it.
 - name: Install the secret source module
   ansible.builtin.copy:
     src: infisical.py
     dest: /usr/local/lib/gitops/infisical.py
     mode: "0644"
+    # The tests run with the controller's Python, which may be newer than the one on this machine.
     validate: python3 -m py_compile %s
 
 - name: Install the deployer script
@@ -143,8 +163,14 @@
     src: gitops.py
     dest: /usr/local/lib/gitops/gitops.py
     mode: "0755"
-    # A script that does not parse would leave the deployer unable to deploy its own fix.
     validate: python3 -m py_compile %s
+
+# Before the unit and the command, which both read it.
+- name: Install the deployer environment
+  ansible.builtin.template:
+    src: gitops.env.j2
+    dest: /etc/gitops.env
+    mode: "0644"
 
 - name: Install the gitops command
   ansible.builtin.copy:
@@ -155,12 +181,9 @@
       [ "$1" = run ] && exec systemctl start gitops.service
       # The service user may not be able to read the directory of the caller.
       cd {{ gitops_home }} || exit
-      exec runuser -u {{ gitops_user }} -- env GITOPS_HOME={{ gitops_home }} \
-        GITOPS_REPOSITORY={{ gitops_repository }} \
-        GITOPS_INFISICAL_URL={{ gitops_infisical_url }} \
-        GITOPS_INFISICAL_PROJECT_ID={{ gitops_infisical_project_id }} \
-        GITOPS_INFISICAL_ENVIRONMENT={{ gitops_infisical_environment }} \
-        /usr/local/lib/gitops/gitops.py "$@"
+      set -a
+      . /etc/gitops.env
+      exec runuser -u {{ gitops_user }} -- /usr/local/lib/gitops/gitops.py "$@"
     mode: "0755"
 
 - name: Install the service and timer units

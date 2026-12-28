@@ -227,7 +227,12 @@ def check_passed(returncode: int, output: str, new_hosts: set[str]) -> bool:
     recap = RECAP.findall(output)
     unreachable = {host for host, count, _ in recap if int(count)}
     failed = any(int(count) for _, _, count in recap)
-    return bool(unreachable) and not failed and unreachable <= new_hosts
+    if failed or not unreachable:
+        return False
+    if unreachable <= new_hosts:
+        return True
+    # May be a network blip, so it is worth another try.
+    raise NotStarted("ansible check could not reach a machine")
 
 
 def redact(text: str, values: Iterable[str]) -> str:
@@ -335,7 +340,9 @@ def tofu_plan(source: Path, secrets: Secrets) -> tuple[Path, dict]:
 
 
 def tofu_apply(source: Path, secrets: Secrets, plan_file: Path) -> None:
-    command = tofu_command(source, "apply", "-input=false", "-no-color", str(plan_file))
+    command = tofu_command(
+        source, "apply", "-input=false", "-no-color", "-lock-timeout=5m", str(plan_file)
+    )
     if run(command, secrets, env=secrets.env)[0]:
         raise DeployError("tofu apply failed")
 
