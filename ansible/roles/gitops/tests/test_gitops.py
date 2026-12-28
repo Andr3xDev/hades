@@ -309,7 +309,7 @@ class ApplyStateTest(RepositoryTest):
 
     def test_apply_that_fails_after_starting_is_not_repeated(self):
         self.deploy.side_effect = REAL_DEPLOY
-        summary = {"add": 1, "change": 0, "destroy": 0, "destroyed_machines": 0, "new_hosts": set()}
+        summary = {"add": 1, "change": 0, "destroy": 0, "machines_losing_data": 0, "new_hosts": set()}
         saved = []
 
         def tofu_apply(*_):
@@ -459,6 +459,27 @@ class GuardTest(unittest.TestCase):
     def test_allows_machine_updates_and_deleting_other_resources(self):
         gitops.guard(self.summary("proxmox_virtual_environment_container", ["update"]))
         gitops.guard(self.summary("proxmox_download_file", ["delete"]))
+
+    def test_blocks_an_update_that_removes_or_shrinks_a_disk(self):
+        def update(resource_type, before, after):
+            change = {"actions": ["update"], "before": {"disk": before}, "after": {"disk": after}}
+            resource = {"mode": "managed", "type": resource_type, "change": change}
+            return gitops.plan_summary({"resource_changes": [resource]})
+
+        def vm_disks(*sizes):
+            return [{"interface": f"scsi{index}", "size": size} for index, size in enumerate(sizes)]
+
+        vm, container = "proxmox_virtual_environment_vm", "proxmox_virtual_environment_container"
+        blocked = (
+            (vm, vm_disks(32, 32), vm_disks(32)),
+            (vm, vm_disks(32, 32), vm_disks(32, 16)),
+            (container, [{"size": 4}], [{"size": 2}]),
+        )
+        for resource_type, before, after in blocked:
+            with self.subTest(after=after), self.assertRaisesRegex(gitops.DeployError, "disks"):
+                gitops.guard(update(resource_type, before, after))
+        gitops.guard(update(vm, vm_disks(32, 32), vm_disks(32, 64)))
+        gitops.guard(update(container, [{"size": 4}], [{"size": 8}]))
 
     def test_deploy_and_dry_run_refuse_a_destructive_plan_before_running_anything(self):
         summary = self.summary("proxmox_virtual_environment_container", ["delete"])
