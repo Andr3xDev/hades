@@ -1,0 +1,111 @@
+---
+- name: Download the repository signing key
+  ansible.builtin.get_url:
+    url: "{{ docker_repository_key_url }}"
+    dest: "{{ docker_repository_keyring }}"
+    checksum: "sha256:{{ docker_repository_key_sha256 }}"
+    mode: "0644"
+
+- name: Add the Docker repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/docker.list
+    content: |
+      deb [arch=amd64 signed-by={{ docker_repository_keyring }}] https://download.docker.com/linux/debian trixie stable
+    mode: "0644"
+
+# A dry run cannot count on the disk or the packages: an earlier apply may have stopped short.
+- name: Mount the data disk and install Docker
+  when: not ansible_check_mode
+  block:
+    - name: Look up the data disk
+      ansible.builtin.stat:
+        path: "{{ docker_data_device }}"
+        follow: true
+      register: docker_data_disk
+
+    - name: Check the data disk is attached
+      ansible.builtin.assert:
+        that: docker_data_disk.stat.exists
+        fail_msg: "Data disk {{ docker_data_device }} not found"
+        quiet: true
+
+    - name: Look for the data disk mount in fstab
+      ansible.builtin.command: findmnt --fstab --mountpoint {{ docker_data_dir }}
+      register: docker_data_fstab
+      changed_when: false
+      failed_when: docker_data_fstab.rc not in [0, 1]
+
+    # Exit code 2 means no signature found, which a damaged superblock also gives.
+    - name: Look for a filesystem on the data disk
+      ansible.builtin.command: blkid -p {{ docker_data_device }}
+      register: docker_data_blkid
+      changed_when: false
+      failed_when: docker_data_blkid.rc not in [0, 2]
+
+    # fstab is written after the format: once it declares the mount, the disk held data.
+    - name: Format the empty data disk
+      ansible.builtin.command: mkfs.ext4 {{ docker_data_device }}
+      when: docker_data_blkid.rc == 2 and docker_data_fstab.rc == 1
+      changed_when: true
+
+    # Docker pulls in the mount and does not start without it, so it never writes to the system disk
+    # instead. A missing disk does not stop the boot.
+    - name: Declare the data disk mount
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '\s{{ docker_data_dir }}\s'
+        line: >-
+          {{ docker_data_device }} {{ docker_data_dir }} ext4
+          x-systemd.before=docker.service,x-systemd.required-by=docker.service 0 2
+
+    - name: Mount the data disk
+      ansible.builtin.systemd_service:
+        name: "{{ docker_data_dir[1:] | replace('/', '-') }}.mount"
+        state: started
+        daemon_reload: true
+
+    - name: Ensure the Docker configuration directory exists
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        mode: "0755"
+
+    # Before the install, so that the first start already uses it.
+    - name: Limit the size of the container logs
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        content: |
+          {
+            "log-driver": "local",
+            "log-opts": { "max-size": "10m", "max-file": "3" }
+          }
+        mode: "0644"
+      notify: Restart Docker
+
+    - name: Install the pinned packages
+      ansible.builtin.apt:
+        name: "{{ name_and_version }}"
+        update_cache: true
+        allow_downgrade: true
+      vars:
+        name_and_version: "{{ docker_packages.keys() | zip(docker_packages.values()) | map('join', '=') | list }}"
+
+    # The pin holds Docker back when the base role upgrades. After the install: the apt module cannot
+    # downgrade to an already pinned version below 1000, and from 1000 up an upgrade downgrades.
+    - name: Pin the Docker packages
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/docker
+        content: |
+          {% for name, version in docker_packages.items() %}
+          Package: {{ name }}
+          Pin: version {{ version }}
+          Pin-Priority: 999
+
+          {% endfor %}
+        mode: "0644"
+
+    - name: Enable Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started

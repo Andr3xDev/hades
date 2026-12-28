@@ -10,6 +10,17 @@
         timeout: 180
       when: not ansible_check_mode
 
+    # A new VM accepts SSH while cloud-init is still writing its apt sources. Containers lack it.
+    - name: Wait for cloud-init
+      ansible.builtin.command:
+        cmd: cloud-init status --wait
+        removes: /usr/bin/cloud-init
+      register: cloud_init
+      changed_when: false
+      # Exit code 2 is a finished boot with recoverable warnings.
+      failed_when: cloud_init.rc not in [0, 2]
+      when: not ansible_check_mode
+
 - name: Configure the base of every guest
   hosts: guests
   roles:
@@ -26,3 +37,8 @@
   hosts: charon
   roles:
     - tailscale
+
+- name: Configure the Docker host of the apps
+  hosts: pantheon
+  roles:
+    - docker
