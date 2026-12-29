@@ -42,3 +42,9 @@
   hosts: pantheon
   roles:
     - docker
+
+# Last: it also builds on hermes, and a failed build must not stop the plays above.
+- name: Configure the reverse proxy
+  hosts: styx
+  roles:
+    - caddy

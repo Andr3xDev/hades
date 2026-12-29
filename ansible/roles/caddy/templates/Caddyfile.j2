@@ -1,0 +1,36 @@
+{
+	# Reachable only by the service user and root.
+	admin unix//run/caddy/admin.sock
+	persist_config off
+	# One explicit issuer, without fallback: the CAA record of the zone admits Let's Encrypt only.
+	cert_issuer acme {
+		dir https://acme-v02.api.letsencrypt.org/directory
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		# Propagation is checked against public DNS, whatever the resolver of the machine says.
+		resolvers 1.1.1.1 1.0.0.1
+	}
+}
+
+# Over HTTP, names of the wildcard are redirected to HTTPS; anything else gets no answer.
+http:// {
+	abort
+}
+
+*.{{ domain }} {
+{% for name, service in caddy_services.items() %}
+	@{{ name }} host {{ name }}.{{ domain }}
+	handle @{{ name }} {
+		reverse_proxy {{ service.upstream }} {
+{% if service.self_signed | default(false) %}
+			transport http {
+				tls_insecure_skip_verify
+			}
+{% endif %}
+		}
+	}
+
+{% endfor %}
+	handle {
+		abort
+	}
+}

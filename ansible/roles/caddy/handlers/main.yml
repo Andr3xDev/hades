@@ -1,0 +1,15 @@
+---
+# A new binary, unit or token needs a restart; the Caddyfile alone is reloaded without downtime.
+- name: Restart caddy
+  ansible.builtin.systemd_service:
+    name: caddy.service
+    state: restarted
+    daemon_reload: true
+  # A dry run of the first install has no unit to restart.
+  when: not ansible_check_mode
+
+- name: Reload caddy
+  ansible.builtin.systemd_service:
+    name: caddy.service
+    state: reloaded
+  when: not ansible_check_mode

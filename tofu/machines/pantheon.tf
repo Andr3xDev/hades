@@ -10,7 +10,7 @@ module "pantheon" {
   memory_mb       = 4096
   disk_gb         = 32
   data_disk_gb    = 32
-  ipv4_address    = "${local.hosts.pantheon.ansible_host}/24"
+  ipv4_address    = "${var.hosts.pantheon.ansible_host}/24"
   ipv4_gateway    = local.ipv4_gateway
   dns_servers     = local.dns_servers
   ssh_public_keys = local.ssh_public_keys

@@ -1,0 +1,30 @@
+---
+# Service name, served as <name>.{{ domain }}, to where it lives. self_signed skips the
+# verification of the certificate of that upstream only.
+caddy_services:
+  nyx:
+    upstream: "https://{{ hostvars['nyx'].ansible_host }}:8006"
+    self_signed: true
+
+# Read from the environment, under the name of its Infisical key.
+caddy_cloudflare_api_token: "{{ lookup('ansible.builtin.env', 'caddy_cloudflare_api_token') | trim }}"
+
+# The versions of Caddy and of its plugins are pinned in files/go.mod.
+# To upgrade Go, change the version and its SHA-256 together.
+caddy_go_version: 1.27.5
+caddy_go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+
+# On the build machine.
+caddy_build_dir: /opt/caddy-build
+caddy_sources: [main.go, go.mod, go.sum]
+caddy_build_flags: [-trimpath, -ldflags=-s -w]
+# Only what changes the binary: the build directories are set by the task.
+caddy_build_env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: "0"
+# A new ID, and so a new build, only when the toolchain, a flag or a source changes.
+caddy_build_id: >-
+  {{ ([caddy_go_version, caddy_build_flags, caddy_build_env]
+      + query('ansible.builtin.file', *caddy_sources)) | to_json | hash('sha256') }}
+# Where the controller keeps the fetched binary between runs.
+caddy_binary_cache: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/hades/caddy-{{ caddy_build_id }}"

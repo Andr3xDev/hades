@@ -1,0 +1,71 @@
+---
+# First on purpose. The plugin quotes a malformed token in its error, which would reach the
+# journal: this is the same format that it accepts.
+# The result is not hidden: it shows the expression, never the value.
+- name: Check the Cloudflare token
+  ansible.builtin.assert:
+    that: caddy_cloudflare_api_token is match('([A-Za-z0-9_-]{35,50}|cf(ut|at)_[A-Za-z0-9_-]{32,256})$')
+    fail_msg: >-
+      The environment variable caddy_cloudflare_api_token (Infisical /ansible) is missing or is
+      not a Cloudflare API token.
+    quiet: true
+
+- name: Build the binary
+  ansible.builtin.import_tasks: build.yml
+
+- name: Create the unprivileged service user
+  ansible.builtin.user:
+    name: caddy
+    home: /var/lib/caddy
+    create_home: false
+    shell: /usr/sbin/nologin
+    system: true
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: /etc/caddy
+    state: directory
+    mode: "0755"
+
+# A dry run builds nothing, so it may have no binary to compare with.
+- name: Install Caddy
+  ansible.builtin.copy:
+    src: "{{ caddy_binary_cache }}"
+    dest: /usr/local/bin/caddy
+    mode: "0755"
+    validate: "%s version"
+  when: not ansible_check_mode
+  notify: Restart caddy
+
+- name: Install the Cloudflare token
+  ansible.builtin.copy:
+    dest: /etc/caddy/caddy.env
+    content: |
+      CLOUDFLARE_API_TOKEN={{ caddy_cloudflare_api_token }}
+    mode: "0600"
+  no_log: true
+  notify: Restart caddy
+
+- name: Install the Caddyfile
+  ansible.builtin.template:
+    src: Caddyfile.j2
+    dest: /etc/caddy/Caddyfile
+    mode: "0644"
+    # A placeholder of the right format: validating needs no real token.
+    validate: env CLOUDFLARE_API_TOKEN={{ 'x' * 40 }} /usr/local/bin/caddy validate --adapter caddyfile --config %s
+  notify: Reload caddy
+
+- name: Install the service unit
+  ansible.builtin.copy:
+    src: caddy.service
+    dest: /etc/systemd/system/caddy.service
+    mode: "0644"
+  notify: Restart caddy
+
+- name: Enable and start Caddy
+  ansible.builtin.systemd_service:
+    name: caddy.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode

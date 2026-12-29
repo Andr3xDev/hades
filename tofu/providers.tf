@@ -17,7 +17,7 @@ terraform {
 
 # The API token comes from PROXMOX_VE_API_TOKEN.
 provider "proxmox" {
-  endpoint = "https://192.168.2.20:8006/"
+  endpoint = "https://${local.nodes.nyx.ansible_host}:8006/"
   # Proxmox uses a self-signed certificate; the API is reachable on the LAN only.
   insecure = true
 }
