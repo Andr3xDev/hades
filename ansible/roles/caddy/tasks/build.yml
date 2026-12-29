@@ -1,0 +1,66 @@
+---
+# hermes compiles, so that the proxy only ever receives a binary. A dry run builds nothing.
+- name: Build Caddy on hermes
+  delegate_to: hermes
+  when: not ansible_check_mode
+  block:
+    - name: Create the build directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ caddy_build_dir }}/{{ caddy_build_id }}"
+        - "{{ caddy_build_dir }}/tmp"
+
+    - name: Download the pinned Go toolchain
+      ansible.builtin.get_url:
+        url: "https://go.dev/dl/go{{ caddy_go_version }}.linux-amd64.tar.gz"
+        dest: "{{ caddy_build_dir }}/go{{ caddy_go_version }}.linux-amd64.tar.gz"
+        checksum: "sha256:{{ caddy_go_sha256 }}"
+        mode: "0644"
+
+    # Renamed only when complete, so an interrupted unpack is redone over what it left.
+    - name: Unpack the Go toolchain
+      ansible.builtin.shell:
+        cmd: >-
+          mkdir -p go-{{ caddy_go_version }}.partial
+          && tar -xzf go{{ caddy_go_version }}.linux-amd64.tar.gz -C go-{{ caddy_go_version }}.partial
+          && mv go-{{ caddy_go_version }}.partial go-{{ caddy_go_version }}
+        chdir: "{{ caddy_build_dir }}"
+        creates: "{{ caddy_build_dir }}/go-{{ caddy_go_version }}"
+
+    - name: Copy the Caddy sources
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ caddy_build_dir }}/{{ caddy_build_id }}/{{ item }}"
+        mode: "0644"
+      loop: "{{ caddy_sources }}"
+
+    - name: Compile Caddy
+      ansible.builtin.command:
+        argv: >-
+          {{ [caddy_build_dir ~ '/go-' ~ caddy_go_version ~ '/go/bin/go', 'build']
+             + caddy_build_flags + ['-o', 'caddy.partial', '.'] }}
+        chdir: "{{ caddy_build_dir }}/{{ caddy_build_id }}"
+        creates: "{{ caddy_build_dir }}/{{ caddy_build_id }}/caddy"
+      # /tmp is held in memory, which hermes has little of: hence GOTMPDIR.
+      environment: >-
+        {{ caddy_build_env | combine({
+             'GOPATH': caddy_build_dir ~ '/gopath',
+             'GOCACHE': caddy_build_dir ~ '/cache',
+             'GOTMPDIR': caddy_build_dir ~ '/tmp',
+           }) }}
+
+    # An interrupted build must not leave a file that passes for the finished binary.
+    - name: Keep the finished binary
+      ansible.builtin.command:
+        argv: [mv, caddy.partial, caddy]
+        chdir: "{{ caddy_build_dir }}/{{ caddy_build_id }}"
+        creates: "{{ caddy_build_dir }}/{{ caddy_build_id }}/caddy"
+
+    - name: Fetch the binary
+      ansible.builtin.fetch:
+        src: "{{ caddy_build_dir }}/{{ caddy_build_id }}/caddy"
+        dest: "{{ caddy_binary_cache }}"
+        flat: true
