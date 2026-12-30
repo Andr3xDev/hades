@@ -1,0 +1,7 @@
+---
+# The key is the service name, served as <name>.{{ domain }}. The port is where it listens on
+# pantheon. OpenTofu reads this file too (tofu/main.tf).
+apps:
+  docs:
+    repo: Andr3xDev/hades-docs
+    port: 8081

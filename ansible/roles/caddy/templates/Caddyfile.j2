@@ -20,7 +20,7 @@ http:// {
 {% for name, service in caddy_services.items() %}
 	@{{ name }} host {{ name }}.{{ domain }}
 	handle @{{ name }} {
-		reverse_proxy {{ service.upstream }} {
+		reverse_proxy {{ service.upstream if service.upstream is defined else 'http://' ~ hostvars['pantheon'].ansible_host ~ ':' ~ service.port }} {
 {% if service.self_signed | default(false) %}
 			transport http {
 				tls_insecure_skip_verify

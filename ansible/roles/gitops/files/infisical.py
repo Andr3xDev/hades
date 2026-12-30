@@ -20,6 +20,7 @@ REQUIRED_KEYS = {
         "ansible_ssh_private_key",
         "tailscale_join_oauth_client_secret",
         "caddy_cloudflare_api_token",
+        "apps_github_token",
     ),
     "github": ("github_token",),
 }
