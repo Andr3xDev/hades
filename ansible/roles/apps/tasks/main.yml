@@ -1,0 +1,149 @@
+---
+# Runs on hermes after the gitops role, whose packages and library the app deployer uses.
+
+# First on purpose, as in the caddy role: a missing token must stop the role before any change.
+# The result is not hidden: it shows the expression, never the value.
+- name: Check the GitHub token of the apps
+  ansible.builtin.assert:
+    that: apps_github_token is match('[!-~]+\Z')
+    fail_msg: >-
+      The environment variable apps_github_token (Infisical /ansible) is missing or has whitespace,
+      control or non-ASCII characters.
+    quiet: true
+
+# Debian's own client, not the Docker repository: apt on hermes is what lets the infrastructure
+# deployer update itself, so it must not depend on a third party.
+- name: Install the Docker client
+  ansible.builtin.apt:
+    name: "{{ apps_docker_cli_packages }}"
+    # Nothing here may bring in a daemon.
+    install_recommends: false
+
+- name: Create the unprivileged service user of the apps
+  ansible.builtin.user:
+    name: "{{ apps_user }}"
+    home: "{{ apps_home }}"
+    shell: /usr/sbin/nologin
+    system: true
+
+- name: Create the private directories of the app deployer
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ apps_user }}"
+    group: "{{ apps_user }}"
+    mode: "0700"
+  loop:
+    - "{{ apps_home }}"
+    - "{{ apps_home }}/gnupg"
+    - "{{ apps_home }}/.ssh"
+  register: apps_service_dirs
+
+- name: Set up the owner key of the app deployer
+  ansible.builtin.import_role:
+    name: gitops
+    tasks_from: owner_key
+  vars:
+    gitops_user: "{{ apps_user }}"
+    gitops_home: "{{ apps_home }}"
+    gitops_service_dirs: "{{ apps_service_dirs }}"
+
+# Also in a dry run, so that the check of a PR runs them against its gitops.py.
+- name: Test the app deployer
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -B
+      - -m
+      - unittest
+      - discover
+      - -s
+      - "{{ role_path }}/tests"
+  environment:
+    # A test that forgot its own temporary home must not reach the real state.
+    APPS_HOME: /nonexistent
+    GITOPS_HOME: /nonexistent
+  delegate_to: localhost
+  check_mode: false
+  changed_when: false
+
+- name: Install the app deployer
+  ansible.builtin.copy:
+    src: apps.py
+    # Next to gitops.py, which it imports.
+    dest: /usr/local/lib/gitops/apps.py
+    mode: "0755"
+    validate: python3 -m py_compile %s
+  # A dry run of the first install has no library directory yet.
+  when: not (ansible_check_mode and apps_service_dirs is changed)
+
+- name: Install the list of apps
+  ansible.builtin.copy:
+    dest: /etc/apps.json
+    content: "{{ apps | to_nice_json }}\n"
+    mode: "0644"
+
+# A dry run of the first install has neither the user nor the directory of the file.
+- name: Install the GitHub token of the apps
+  ansible.builtin.copy:
+    dest: "{{ apps_home }}/github_token"
+    content: "{{ apps_github_token }}\n"
+    owner: "{{ apps_user }}"
+    group: "{{ apps_user }}"
+    mode: "0600"
+  no_log: true
+  when: not (ansible_check_mode and apps_service_dirs is changed)
+
+# The private key never leaves hermes. A dry run skips the command.
+- name: Generate the SSH key of the app deployer
+  ansible.builtin.command:
+    argv:
+      - runuser
+      - -u
+      - "{{ apps_user }}"
+      - --
+      - ssh-keygen
+      - -q
+      - -t
+      - ed25519
+      - -N
+      - ""
+      - -C
+      - "{{ apps_user }}@hermes"
+      - -f
+      - "{{ apps_home }}/.ssh/id_ed25519"
+    creates: "{{ apps_home }}/.ssh/id_ed25519"
+
+# Before the timer, so that its first run can already log in.
+- name: Let the app deployer use the Docker of pantheon
+  ansible.builtin.import_tasks: pantheon.yml
+
+- name: Install the apps command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/apps
+    content: |
+      #!/bin/sh
+      # A run needs the whole environment of the unit, so it goes through systemd.
+      [ "$1" = run ] && exec systemctl start apps.service
+      # The service user may not be able to read the directory of the caller.
+      cd {{ apps_home }} || exit
+      exec runuser -u {{ apps_user }} -- env APPS_HOME={{ apps_home }} /usr/local/lib/gitops/apps.py "$@"
+    mode: "0755"
+
+- name: Install the app service and timer units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop:
+    - apps.service
+    - apps.timer
+  notify: Reload systemd and restart the apps timer
+
+- name: Enable the apps timer
+  ansible.builtin.systemd_service:
+    name: apps.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode

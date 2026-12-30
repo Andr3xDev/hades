@@ -1,6 +1,8 @@
 ---
 # The key is the service name, served as <name>.{{ domain }}. The port is where it listens on
 # pantheon. OpenTofu reads this file too (tofu/main.tf).
+# The repository of an app has compose.yaml at its root, publishes ${PORT} and names what it builds
+# `image: <name>:${TAG}`. No relative bind mounts, submodules or Git LFS.
 apps:
   docs:
     repo: Andr3xDev/hades-docs

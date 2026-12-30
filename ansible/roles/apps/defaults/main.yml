@@ -1,0 +1,13 @@
+---
+# The apps themselves are declared in the inventory (group_vars/all.yml). The trust settings are the
+# ones of the gitops role.
+apps_user: apps
+apps_home: /var/lib/apps
+# The account on pantheon that the deployer logs in to. It can only reach Docker.
+apps_docker_user: apps-deploy
+apps_docker_host: "{{ hostvars['pantheon'].ansible_host }}"
+
+apps_docker_cli_packages: [docker-buildx, docker-cli, docker-compose]
+
+# Read from the environment, under the name of its Infisical key.
+apps_github_token: "{{ lookup('ansible.builtin.env', 'apps_github_token') | trim }}"

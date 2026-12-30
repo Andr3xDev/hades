@@ -43,8 +43,14 @@
   roles:
     - docker
 
-# Last: it also builds on hermes, and a failed build must not stop the plays above.
+# Late: it also builds on hermes, and a failed build must not stop the plays above.
 - name: Configure the reverse proxy
   hosts: styx
   roles:
     - caddy
+
+# Last: it needs the Docker of pantheon, and its failure must not stop any play above.
+- name: Configure the deployer of the apps
+  hosts: hermes
+  roles:
+    - apps

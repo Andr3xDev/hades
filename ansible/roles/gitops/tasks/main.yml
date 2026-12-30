@@ -67,68 +67,8 @@
         dest: /usr/local/bin/tofu
         state: link
 
-- name: Look for the owner key in the dedicated keyring
-  ansible.builtin.command: &list_owner_key
-    argv:
-      - runuser
-      - -u
-      - "{{ gitops_user }}"
-      - --
-      - gpg
-      - --homedir={{ gitops_home }}/gnupg
-      - --batch
-      - --with-colons
-      - --list-keys
-      - "{{ gitops_owner_fingerprint }}"
-  register: gitops_owner_key
-  check_mode: false
-  changed_when: false
-  failed_when: false
-
-# Downloaded when the key is missing or the local primary key shows as expired or revoked. The
-# deployer only downloads again once a local key or subkey expired. A revocation or new subkey
-# published upstream changes nothing local, so neither one sees it: import it by hand.
-- name: Import the owner key
-  when:
-    - not (ansible_check_mode and gitops_service_dirs is changed)
-    - gitops_owner_key.rc != 0 or gitops_owner_key.stdout is search('^pub:[er]:', multiline=true)
-  block:
-    - name: Download the owner public key
-      ansible.builtin.get_url:
-        url: "{{ gitops_owner_key_url }}"
-        dest: "{{ gitops_tools_dir }}/downloads/owner.asc"
-        force: true
-        mode: "0644"
-
-    - name: Add it to the keyring
-      ansible.builtin.command:
-        argv:
-          - runuser
-          - -u
-          - "{{ gitops_user }}"
-          - --
-          - gpg
-          - --homedir={{ gitops_home }}/gnupg
-          - --batch
-          - --import
-          - "{{ gitops_tools_dir }}/downloads/owner.asc"
-      changed_when: true
-
-- name: Read the keyring again
-  ansible.builtin.command: *list_owner_key
-  register: gitops_owner_key
-  check_mode: false
-  changed_when: false
-  failed_when: false
-
-- name: Check that the keyring holds the pinned primary key
-  ansible.builtin.assert:
-    that: >-
-      gitops_owner_key.stdout is search('^pub:.*\nfpr:::::::::' ~ gitops_owner_fingerprint ~ ':',
-      multiline=true)
-    fail_msg: "{{ gitops_owner_key_url }} does not provide the key {{ gitops_owner_fingerprint }}"
-    quiet: true
-  when: not ansible_check_mode
+- name: Set up the owner key
+  ansible.builtin.import_tasks: owner_key.yml
 
 # A script that fails to load would leave the deployer unable to deploy its own fix. The tests
 # import both, so they run before either one is installed, also in a dry run.
