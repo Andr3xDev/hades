@@ -15,4 +15,9 @@ module "pantheon" {
   dns_servers     = local.dns_servers
   ssh_public_keys = local.ssh_public_keys
   protected       = true
+
+  inbound_rules = [
+    { comment = "SSH from the LAN", source = local.lan_cidr, proto = "tcp", dport = "22" },
+    { comment = "Ping from the LAN", source = local.lan_cidr, macro = "Ping" },
+  ]
 }
