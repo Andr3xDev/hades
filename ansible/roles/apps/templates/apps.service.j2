@@ -1,0 +1,24 @@
+[Unit]
+Description=Deploy the apps on pantheon
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!{{ apps_home }}/paused
+
+[Service]
+Type=oneshot
+User={{ apps_user }}
+Environment=APPS_HOME={{ apps_home }}
+Environment=GNUPGHOME={{ apps_home }}/gnupg
+Environment=GITOPS_FINGERPRINT={{ gitops_owner_fingerprint }}
+Environment=GITOPS_KEY_URL={{ gitops_owner_key_url }}
+Environment=DOCKER_HOST=ssh://{{ apps_docker_user }}@{{ apps_docker_host }}
+# A stalled fetch must fail instead of blocking every app.
+Environment=GIT_HTTP_LOW_SPEED_LIMIT=1000
+Environment=GIT_HTTP_LOW_SPEED_TIME=60
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/lib/gitops/apps.py run
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Images keep the modes of the checkout, so their non-root users need world-readable files. The
+# deployer's own files stay private inside its 0700 home.
+UMask=0022

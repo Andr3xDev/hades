@@ -1,0 +1,60 @@
+---
+# A dry run has no key to read, and pantheon may not have Docker yet.
+- name: Authorize hermes on pantheon
+  when: not ansible_check_mode
+  block:
+    - name: Read the public key of the app deployer
+      ansible.builtin.slurp:
+        src: "{{ apps_home }}/.ssh/id_ed25519.pub"
+      register: apps_public_key
+
+    # Membership of the docker group is root on pantheon: the restriction below only narrows what
+    # the key can ask for.
+    - name: Create the deploy account on pantheon
+      ansible.builtin.user:
+        name: "{{ apps_docker_user }}"
+        groups: docker
+        # sshd runs the forced command with it.
+        shell: /bin/sh
+        system: true
+        create_home: true
+      delegate_to: pantheon
+      register: apps_docker_account
+
+    - name: Ensure the deploy account has a .ssh directory
+      ansible.builtin.file:
+        path: "{{ apps_docker_account.home }}/.ssh"
+        state: directory
+        mode: "0755"
+      delegate_to: pantheon
+
+    # The forced command is what the Docker CLI runs on the other end of ssh://.
+    - name: Authorize the key for Docker only
+      ansible.builtin.copy:
+        dest: "{{ apps_docker_account.home }}/.ssh/authorized_keys"
+        content: |
+          restrict,command="docker system dial-stdio" {{ apps_public_key.content | b64decode | trim }}
+        mode: "0644"
+      delegate_to: pantheon
+
+    # Read over the connection Ansible already trusts, so the deployer never trusts a key on sight.
+    - name: Read the host key of pantheon
+      ansible.builtin.slurp:
+        src: /etc/ssh/ssh_host_ed25519_key.pub
+      delegate_to: pantheon
+      register: apps_host_key
+
+    # Ansible owns known_hosts: ssh must not try to add the other host keys of pantheon to it.
+    - name: Keep ssh from updating the pinned host key
+      ansible.builtin.copy:
+        dest: "{{ apps_home }}/.ssh/config"
+        content: |
+          UpdateHostKeys no
+        mode: "0644"
+
+    - name: Pin the host key of pantheon
+      ansible.builtin.copy:
+        dest: "{{ apps_home }}/.ssh/known_hosts"
+        content: |
+          {{ apps_docker_host }} {{ apps_host_key.content | b64decode | trim }}
+        mode: "0644"
