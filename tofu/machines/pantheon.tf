@@ -16,8 +16,14 @@ module "pantheon" {
   ssh_public_keys = local.ssh_public_keys
   protected       = true
 
-  inbound_rules = [
-    { comment = "SSH from the LAN", source = local.lan_cidr, proto = "tcp", dport = "22" },
-    { comment = "Ping from the LAN", source = local.lan_cidr, macro = "Ping" },
-  ]
+  inbound_rules = concat(
+    [
+      { comment = "SSH from the LAN", source = local.lan_cidr, proto = "tcp", dport = "22" },
+      { comment = "Ping from the LAN", source = local.lan_cidr, macro = "Ping" },
+    ],
+    [
+      for name, app in var.apps :
+      { comment = "${name} from styx", source = var.hosts.styx.ansible_host, proto = "tcp", dport = app.port }
+    ],
+  )
 }

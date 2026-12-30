@@ -10,6 +10,18 @@
       not a Cloudflare API token.
     quiet: true
 
+# A shared port would break one of the apps, and a fixed service's name would take over its route.
+# Checked here because a dry run does not validate the Caddyfile.
+- name: Check the declared apps
+  ansible.builtin.assert:
+    that:
+      - apps.values() | map(attribute='port') | select('integer') | select('ge', 1024) | select('le', 65535) | unique | length == apps | length
+      - apps.keys() | select('match', '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') | difference(caddy_fixed_services.keys()) | length == apps | length
+    fail_msg: >-
+      Each app (inventory/group_vars/all.yml) needs its own integer port in 1024-65535, and a
+      lowercase DNS label as name that no fixed service has
+      ({{ caddy_fixed_services.keys() | join(', ') }}).
+
 - name: Build the binary
   ansible.builtin.import_tasks: build.yml
 

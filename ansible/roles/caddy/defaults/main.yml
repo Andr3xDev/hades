@@ -1,10 +1,12 @@
 ---
 # Service name, served as <name>.{{ domain }}, to where it lives. self_signed skips the
-# verification of the certificate of that upstream only.
-caddy_services:
+# verification of the certificate of that upstream only. Apps are declared in the inventory
+# (group_vars/all.yml) and added below.
+caddy_fixed_services:
   nyx:
     upstream: "https://{{ hostvars['nyx'].ansible_host }}:8006"
     self_signed: true
+caddy_services: "{{ caddy_fixed_services | combine(apps) }}"
 
 # Read from the environment, under the name of its Infisical key.
 caddy_cloudflare_api_token: "{{ lookup('ansible.builtin.env', 'caddy_cloudflare_api_token') | trim }}"
