@@ -124,6 +124,8 @@
           - "--advertise-routes={{ tailscale_advertise_routes }}"
           - --accept-dns=false
           - --accept-routes=false
+          # Guest firewalls allow SSH only from the LAN, so tailnet clients must arrive with charon's address.
+          - --snat-subnet-routes=true
       changed_when: false
 
     - name: Wait for the route to be active
