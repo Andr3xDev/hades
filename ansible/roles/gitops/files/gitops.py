@@ -46,6 +46,8 @@ SHORTEST_REDACTED = 8
 EXPIRED_KEY = re.compile(r"^(pub|sub):e:", re.M)
 MACHINE_TYPE = re.compile(r"proxmox_(virtual_environment_)?(cloned_)?(vm2?|container)")
 RECAP = re.compile(r"^(\S+)\s+: ok=\d+\s+changed=\d+\s+unreachable=(\d+)\s+failed=(\d+)", re.M)
+# /databases names are open-ended and become environment variables: nothing like PATH may pass.
+DATABASE_KEY = re.compile(r"[a-z0-9_]+_password")
 
 
 class DeployError(Exception):
@@ -323,9 +325,12 @@ def tofu_command(source: Path, *args: str) -> list[str]:
 
 
 def tofu_init(source: Path, token: str) -> Secrets:
-    values, credentials = infisical_groups("tofu", "ansible")
-    masked = [*values["tofu"].values(), *values["ansible"].values(), token, *credentials]
-    secrets = Secrets(values["tofu"], masked, {key: values["ansible"][key] for key in REQUIRED_KEYS["ansible"]})
+    values, credentials = infisical_groups("tofu", "ansible", "databases")
+    masked = [*(value for group in values.values() for value in group.values()), token, *credentials]
+    passwords = {key: value for key, value in values["databases"].items() if DATABASE_KEY.fullmatch(key)}
+    # /ansible last: /databases cannot override it.
+    ansible_env = passwords | {key: values["ansible"][key] for key in REQUIRED_KEYS["ansible"]}
+    secrets = Secrets(values["tofu"], masked, ansible_env)
     command = tofu_command(source, "init", "-input=false", "-no-color", "-lockfile=readonly")
     if run(command, secrets, env=secrets.env)[0]:
         raise NotStarted("tofu init failed")

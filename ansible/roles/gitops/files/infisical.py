@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 HTTP_TIMEOUT_SECONDS = 30
-SECRET_GROUPS = ("tofu", "ansible", "github")
+SECRET_GROUPS = ("tofu", "ansible", "github", "databases")
 # Without these a run would fail halfway or the statuses would crash.
 REQUIRED_KEYS = {
     "ansible": (

@@ -562,6 +562,7 @@ class SecretSourceTest(unittest.TestCase):
                 "apps_github_token": "apps-token-value",
             },
             "/github": {"github_token": "github-token-value"},
+            "/databases": {"mongodb_admin_password": "mongodb-password-value"},
         }
         self.hidden = False
 
@@ -604,16 +605,27 @@ class SecretSourceTest(unittest.TestCase):
     def test_reads_the_groups_from_infisical_and_masks_every_value(self):
         self.save_credential()
         self.folders["/ansible"]["PATH"] = "path-value"
+        self.folders["/databases"] |= {"LD_PRELOAD": "preload-value", "apps_github_token": "override-value"}
 
         secrets = self.tofu_init()
 
         self.assertEqual(secrets.env, self.folders["/tofu"])
         self.assertEqual(
             secrets.ansible_env,
-            {key: self.folders["/ansible"][key] for key in infisical.REQUIRED_KEYS["ansible"]},
+            {key: self.folders["/ansible"][key] for key in infisical.REQUIRED_KEYS["ansible"]}
+            | {"mongodb_admin_password": "mongodb-password-value"},
         )
         self.assertLessEqual(
-            {"key-id-value", "join-secret-value", "client-secret-value", "access-token-value", "path-value"},
+            {
+                "key-id-value",
+                "join-secret-value",
+                "client-secret-value",
+                "access-token-value",
+                "path-value",
+                "mongodb-password-value",
+                "preload-value",
+                "override-value",
+            },
             set(secrets.masked),
         )
 
@@ -670,6 +682,7 @@ class SecretSourceTest(unittest.TestCase):
 
     def test_login_saves_nothing_while_a_run_would_lack_secrets(self):
         del self.folders["/tofu"]
+        self.folders["/databases"].clear()
         del self.folders["/ansible"]["ansible_ssh_private_key"]
         self.folders["/github"]["github_token"] = "bad\ntoken-value"
 
@@ -678,7 +691,7 @@ class SecretSourceTest(unittest.TestCase):
                 self.login("client-secret-value")
 
         message = str(raised.exception)
-        for expected in ("nothing saved", "/tofu", "ansible_ssh_private_key", "github_token"):
+        for expected in ("nothing saved", "/tofu", "/databases", "ansible_ssh_private_key", "github_token"):
             self.assertIn(expected, message)
         self.assertNotIn("token-value", message + output.getvalue())
         self.assertEqual(list(self.credential.parent.iterdir()), [])
