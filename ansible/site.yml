@@ -43,6 +43,12 @@
   roles:
     - docker
 
+# Before the reverse proxy, whose build may fail: the apps need their database.
+- name: Configure the database host of the apps
+  hosts: clio
+  roles:
+    - mongodb
+
 # Late: it also builds on hermes, and a failed build must not stop the plays above.
 - name: Configure the reverse proxy
   hosts: styx

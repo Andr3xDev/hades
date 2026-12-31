@@ -1,0 +1,16 @@
+---
+# The databases are declared in the inventory (group_vars/all.yml).
+# Passwords are read from the environment, under the names of their Infisical keys.
+mongodb_password_keys: >-
+  {{ (['admin'] + databases.mongodb) | map('regex_replace', '^(.*)$', 'mongodb_\1_password') | list }}
+
+# Signing key of the MongoDB 9 repository. A rotated key fails the download: update both.
+mongodb_repository_key_url: https://pgp.mongodb.com/server-9.asc
+mongodb_repository_key_sha256: a8ec953b159e65ee2e327dde5506008d7693c3c6c3841beed421ec429bd10162
+mongodb_repository_keyring: /usr/share/keyrings/mongodb-server-9.asc
+
+# 9.0.4 is the oldest server that runs on the kernel of the Proxmox node.
+mongodb_packages:
+  mongodb-org-server: 9.0.9
+  mongodb-mongosh: 2.14.4
+  mongodb-database-tools: 100.20.1

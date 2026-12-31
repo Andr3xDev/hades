@@ -1,0 +1,108 @@
+---
+# First on purpose: a bad declaration or a missing password must stop the run before any change.
+# A database name is also part of an environment variable that the deployer only passes in this form.
+- name: Check the declared databases
+  ansible.builtin.assert:
+    that:
+      - databases.mongodb | select('match', '[a-z0-9_]{1,63}\Z') | unique | length == databases.mongodb | length
+      - databases.mongodb | intersect(['admin', 'local', 'config']) | length == 0
+    fail_msg: >-
+      Each name in databases.mongodb (inventory/group_vars/all.yml) must be unique, made of a-z,
+      0-9 and _, and not one of admin, local or config.
+    quiet: true
+
+# Only these characters are safe in a connection URI. The deployer does not mask values shorter
+# than 8 characters. The result shows the expression, never the value.
+- name: Check the database passwords
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.env', item) is match('[A-Za-z0-9]{32,}\Z')
+    fail_msg: >-
+      The environment variable {{ item }} (Infisical /databases) is missing or is not at least
+      32 letters and digits.
+    quiet: true
+  loop: "{{ mongodb_password_keys }}"
+
+- name: Download the repository signing key
+  ansible.builtin.get_url:
+    url: "{{ mongodb_repository_key_url }}"
+    dest: "{{ mongodb_repository_keyring }}"
+    checksum: "sha256:{{ mongodb_repository_key_sha256 }}"
+    mode: "0644"
+
+- name: Add the MongoDB repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/mongodb.list
+    content: |
+      deb [arch=amd64 signed-by={{ mongodb_repository_keyring }}] https://repo.mongodb.org/apt/debian trixie/mongodb-org/9.0 main
+    mode: "0644"
+
+# A dry run cannot count on the packages: an earlier apply may have stopped short.
+- name: Install and set up MongoDB
+  when: not ansible_check_mode
+  block:
+    - name: Install the pinned packages
+      ansible.builtin.apt:
+        name: "{{ name_and_version }}"
+        update_cache: true
+        allow_downgrade: true
+      vars:
+        name_and_version: "{{ mongodb_packages.keys() | zip(mongodb_packages.values()) | map('join', '=') | list }}"
+      notify: Restart mongod
+
+    # After the install, for the same reason as the Docker pin.
+    - name: Pin the MongoDB packages
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/mongodb
+        content: |
+          {% for name, version in mongodb_packages.items() %}
+          Package: {{ name }}
+          Pin: version {{ version }}
+          Pin-Priority: 999
+
+          {% endfor %}
+        mode: "0644"
+
+    - name: Configure mongod
+      ansible.builtin.copy:
+        src: mongod.conf
+        dest: /etc/mongod.conf
+        mode: "0644"
+      notify: Restart mongod
+
+    - name: Enable and start mongod
+      ansible.builtin.systemd_service:
+        name: mongod
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Apply a pending restart before logging in
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for mongod to listen
+      ansible.builtin.wait_for:
+        port: 27017
+        timeout: 60
+
+    # Pipelining and stdin keep the passwords out of argv and of temporary files; the
+    # `environment` keyword would put them on the command line of the remote shell.
+    - name: Create and update the database users
+      ansible.builtin.command:
+        argv: [mongosh, --quiet, --norc, --nodb, --eval, "{{ lookup('ansible.builtin.file', 'users.js') }}"]
+        stdin: >-
+          {{ {'databases': databases.mongodb,
+              'passwords': dict(mongodb_password_keys | zip(query('ansible.builtin.env', *mongodb_password_keys)))}
+          | to_json }}
+      vars:
+        ansible_pipelining: true
+      register: mongodb_users
+      changed_when: mongodb_users.stdout | length > 0
+      failed_when: false
+      no_log: true
+
+    # The script prints only names and error messages, never a password.
+    - name: Check the database users
+      ansible.builtin.assert:
+        that: mongodb_users.rc == 0
+        fail_msg: "{{ mongodb_users.stdout or 'mongosh exited with code ' ~ mongodb_users.rc ~ ' and no output' }}"
+        quiet: true
