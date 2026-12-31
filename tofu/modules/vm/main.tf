@@ -92,39 +92,20 @@ resource "proxmox_virtual_environment_vm" "this" {
   }
 }
 
-# Filters nothing until the datacenter firewall is on, which is set by hand because it needs Sys.Modify on /:
-# pvesh set /cluster/firewall/options --policy_in ACCEPT --enable 1
-# Without ACCEPT, the default DROP would start filtering the node too.
-resource "proxmox_virtual_environment_firewall_rules" "this" {
-  node_name = var.node_name
-  vm_id     = proxmox_virtual_environment_vm.this.vm_id
+module "firewall" {
+  source = "../firewall"
 
-  dynamic "rule" {
-    for_each = var.inbound_rules
-
-    content {
-      type    = "in"
-      action  = "ACCEPT"
-      comment = rule.value.comment
-      source  = rule.value.source
-      macro   = rule.value.macro
-      proto   = rule.value.proto
-      dport   = rule.value.dport
-    }
-  }
-}
-
-resource "proxmox_virtual_environment_firewall_options" "this" {
   node_name     = var.node_name
   vm_id         = proxmox_virtual_environment_vm.this.vm_id
-  enabled       = true
-  input_policy  = "DROP"
-  output_policy = "ACCEPT"
+  inbound_rules = var.inbound_rules
+}
 
-  # The provider defaults these two to the opposite of Proxmox: no NDP, and router advertisements allowed.
-  ndp  = true
-  radv = false
+moved {
+  from = proxmox_virtual_environment_firewall_rules.this
+  to   = module.firewall.proxmox_virtual_environment_firewall_rules.this
+}
 
-  # Enabling before the rules exist would cut SSH.
-  depends_on = [proxmox_virtual_environment_firewall_rules.this]
+moved {
+  from = proxmox_virtual_environment_firewall_options.this
+  to   = module.firewall.proxmox_virtual_environment_firewall_options.this
 }
