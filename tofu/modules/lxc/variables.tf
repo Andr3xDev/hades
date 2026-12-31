@@ -71,6 +71,18 @@ variable "dns_servers" {
   type        = list(string)
 }
 
+variable "inbound_rules" {
+  description = "Traffic the firewall lets into the container, dropping the rest; null for no firewall."
+  type = list(object({
+    comment = string
+    source  = string
+    macro   = optional(string)
+    proto   = optional(string)
+    dport   = optional(string)
+  }))
+  default = null
+}
+
 variable "ssh_public_keys" {
   description = "SSH public keys authorized for root."
   type        = list(string)

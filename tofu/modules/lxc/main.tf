@@ -32,6 +32,8 @@ resource "proxmox_virtual_environment_container" "this" {
   network_interface {
     name   = "eth0"
     bridge = var.bridge
+    # Null leaves a container without rules exactly as the provider created it.
+    firewall = var.inbound_rules != null ? true : null
   }
 
   initialization {
@@ -64,4 +66,13 @@ resource "proxmox_virtual_environment_container" "this" {
       device_passthrough,
     ]
   }
+}
+
+module "firewall" {
+  source = "../firewall"
+  count  = var.inbound_rules != null ? 1 : 0
+
+  node_name     = var.node_name
+  container_id  = proxmox_virtual_environment_container.this.vm_id
+  inbound_rules = var.inbound_rules
 }
