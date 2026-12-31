@@ -14,5 +14,9 @@ module "clio" {
   dns_servers      = local.dns_servers
   ssh_public_keys  = local.ssh_public_keys
   protected        = true
-  inbound_rules    = local.lan_inbound_rules
+
+  inbound_rules = concat(
+    local.lan_inbound_rules,
+    [{ comment = "MongoDB from pantheon", source = var.hosts.pantheon.ansible_host, proto = "tcp", dport = "27017" }],
+  )
 }

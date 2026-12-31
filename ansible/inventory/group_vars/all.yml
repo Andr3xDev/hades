@@ -1,4 +1,10 @@
 ---
+# Per engine, the databases on clio. Each has a user of its own name, whose password is
+# mongodb_<name>_password in Infisical /databases. Removing a name deletes nothing.
+databases:
+  mongodb:
+    - chronos
+
 # The key is the service name, served as <name>.{{ domain }}. The port is where it listens on
 # pantheon. OpenTofu reads this file too (tofu/main.tf).
 # The repository of an app has compose.yaml at its root, publishes ${PORT} and names what it builds
